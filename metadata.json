@@ -1,0 +1,6 @@
+{
+  "name": "WiFiLink Desktop",
+  "description": "Real-time Internet Speed Monitor, Network Diagnostics, and encrypted LAN Remote Control & Host Mode desktop companion matching the WiFiLink mobile app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
