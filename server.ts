@@ -113,6 +113,17 @@ let controllerTargetPeer: {
   durationKey: TrustDurationKey;
 } | null = null;
 
+let lastControllerErrorAtMs = 0;
+let lastPairingTarget: {
+  peerId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  host: string;
+  port: number;
+  fingerprint: string;
+  durationKey: TrustDurationKey;
+} | null = null;
+
 const protocolLogs: ProtocolLogEntry[] = [];
 const wsClients = new Set<WebSocket>();
 const wsMobilePeers = new Map<string, { ws: WebSocket; peer: DiscoveredPeer }>();
@@ -135,6 +146,8 @@ const lanDiscovery = new LanDiscoveryService(
     deviceName: store.state.preferences.deviceName,
     port: hostDiscoverable ? hostPort : null,
     fingerprint: identity.fingerprint,
+    keyPem: identity.keyPem,
+    certPem: identity.certPem,
   }),
   () => {
     const peers = getDiscoveredPeersList();
@@ -146,14 +159,34 @@ const lanDiscovery = new LanDiscoveryService(
 
 const autoConnectAttemptTimestamps = new Map<string, number>();
 
+function probeTcpReachable(host: string, port: number, timeoutMs = 450): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+  });
+}
+
 function maybeAutoConnectTrustedLanPeer(peers: DiscoveredPeer[]) {
   if (!store.state.preferences.autoReconnectTrusted) return;
-  if (controllerState.status !== 'IDLE') return;
+  const canRetryAfterError =
+    controllerState.status === 'ERROR' && Date.now() - lastControllerErrorAtMs > 8_000;
+  if (controllerState.status !== 'IDLE' && !canRetryAfterError) return;
   const now = Date.now();
   const eligible = peers.filter((p) => {
     if (p.peerId === identity.peerId) return false;
+    if (p.trustStatus === 'REVOKED') return false;
     const lastTry = autoConnectAttemptTimestamps.get(p.peerId) || 0;
-    if (now - lastTry < 15_000) return false;
+    if (now - lastTry < 12_000) return false;
     if (p.trustStatus === 'TRUSTED_ACTIVE') return true;
     if (
       store.state.preferences.autoApproveSameLan &&
@@ -182,6 +215,38 @@ function maybeAutoConnectTrustedLanPeer(peers: DiscoveredPeer[]) {
     fingerprint: candidate.fingerprint,
     durationKey: store.state.preferences.defaultTrustDuration,
   });
+}
+
+async function probeSavedTrustedPeersForAutoConnect(): Promise<DiscoveredPeer | null> {
+  if (!store.state.preferences.autoReconnectTrusted) return null;
+  const now = Date.now();
+  const savedActive = store.state.trustedPeers.filter((t) => {
+    if (t.peerId === identity.peerId) return false;
+    if (evaluateTrustStatus(t, now) !== 'TRUSTED_ACTIVE') return false;
+    if (!t.host || !t.port) return false;
+    const lastTry = autoConnectAttemptTimestamps.get(t.peerId) || 0;
+    return now - lastTry >= 12_000;
+  });
+
+  for (const saved of savedActive) {
+    const reachable = await probeTcpReachable(saved.host, saved.port, 450);
+    if (reachable) {
+      const peer: DiscoveredPeer = {
+        peerId: saved.peerId,
+        deviceName: saved.deviceName,
+        platform: saved.platform,
+        host: saved.host,
+        port: saved.port,
+        fingerprint: saved.fingerprint,
+        trustStatus: 'TRUSTED_ACTIVE',
+        trustExpiresAtMs: saved.expiresAtMs,
+        lastSeenMs: now,
+        discoverySource: 'SUBNET_SCAN',
+      };
+      return peer;
+    }
+  }
+  return null;
 }
 
 function getAnytimeMobileStateSnapshot() {
@@ -290,7 +355,7 @@ function getDiscoveredPeersList(): DiscoveredPeer[] {
       trustStatus: trusted ? evaluateTrustStatus(trusted, now) : 'UNTRUSTED',
       trustExpiresAtMs: trusted?.expiresAtMs ?? null,
       lastSeenMs: udpPeer.lastSeenMs,
-      discoverySource: 'UDP_LAN',
+      discoverySource: udpPeer.discoverySource,
       connectionKind: udpPeer.connectionKind,
     });
   }
@@ -569,6 +634,10 @@ function startHostTlsServer(): Promise<number> {
               }
 
               const existingTrust = store.state.trustedPeers.find((t) => t.peerId === peerId);
+              const isRevoked =
+                Boolean(existingTrust?.isRevoked) &&
+                (!fingerprint ||
+                  existingTrust!.fingerprint.toUpperCase() === fingerprint.toUpperCase());
               const trustValid =
                 existingTrust &&
                 evaluateTrustStatus(existingTrust) === 'TRUSTED_ACTIVE' &&
@@ -577,6 +646,7 @@ function startHostTlsServer(): Promise<number> {
               const pinMatches = constantTimePinEquals(hostPin, pinCode);
               const remoteAddr = socket.remoteAddress?.replace('::ffff:', '') || '127.0.0.1';
               const sameLanAutoAllowed =
+                !isRevoked &&
                 store.state.preferences.autoApproveSameLan &&
                 isSameSubnetIpv4(remoteAddr) &&
                 (!pinCode || pinMatches);
@@ -765,7 +835,7 @@ function startHostTlsServer(): Promise<number> {
                       entries: listSharedDirectory(parent),
                     })
                   );
-                } else if (action === 'MKDIR') {
+                } else if (action === 'CREATE_FOLDER' || action === 'MKDIR') {
                   const folderName = (arg || rel).trim().replace(/[^\w.\- ]/g, '_');
                   if (folderName) {
                     const parentRel = arg ? rel : '';
@@ -779,6 +849,22 @@ function startHostTlsServer(): Promise<number> {
                       })
                     );
                   }
+                } else if (action === 'CREATE_NOTE') {
+                  let noteFileName = (arg || 'note.txt').trim().replace(/[^\w.\- ]/g, '_');
+                  if (!noteFileName.includes('.')) noteFileName += '.txt';
+                  const notePath = resolveSafeSharedPath(rel ? `${rel}/${noteFileName}` : noteFileName);
+                  fs.writeFileSync(
+                    notePath,
+                    typeof msg.noteContent === 'string' ? msg.noteContent : '',
+                    'utf8'
+                  );
+                  socket.write(
+                    encodeControlPacket({
+                      type: 'file_list_response',
+                      relativePath: rel,
+                      entries: listSharedDirectory(rel),
+                    })
+                  );
                 } else if (action === 'RENAME' && arg.trim() && target !== path.resolve(SHARED_ROOT)) {
                   const cleanName = path.basename(arg.trim()).replace(/[^\w.\- ()]/g, '_');
                   const nextTarget = path.join(path.dirname(target), cleanName);
@@ -923,6 +1009,9 @@ function startHostTlsServer(): Promise<number> {
 }
 
 function setControllerState(next: RemoteConnectionState) {
+  if (next.status === 'ERROR') {
+    lastControllerErrorAtMs = Date.now();
+  }
   controllerState = next;
   broadcastWs('remote:state', controllerState);
 }
@@ -1049,6 +1138,7 @@ function connectToRemotePeer(target: {
     },
     () => {
       socket.setNoDelay(true);
+      socket.setTimeout(6500);
       const clientNonce = crypto.randomBytes(16).toString('hex');
       const helloMsg = {
         type: 'hello',
@@ -1081,6 +1171,17 @@ function connectToRemotePeer(target: {
       }
     }
   }, 3000);
+
+  socket.on('timeout', () => {
+    if (controllerTlsSocket === socket && controllerState.status !== 'CONNECTED') {
+      addProtocolLog('IN', 'TLS_WIRE', 'handshake_timeout', `No response from ${target.host}:${target.port}`);
+      setControllerState({
+        status: 'ERROR',
+        message: `Handshake timed out connecting to ${target.host}:${target.port}`,
+      });
+      socket.destroy();
+    }
+  });
 
   socket.on('data', async (chunk) => {
     let packets;
@@ -1128,41 +1229,36 @@ function connectToRemotePeer(target: {
         const hostNonce = String(msg.nonce || '');
         const sig = signNonceWithIdentity(identity.keyPem, hostNonce);
 
-        let pinToUse = target.pin;
-        const trusted = store.state.trustedPeers.find((t) => t.peerId === remotePeerId);
-        const isAlreadyTrusted = trusted && evaluateTrustStatus(trusted) === 'TRUSTED_ACTIVE';
+        lastPairingTarget = {
+          peerId: remotePeerId,
+          deviceName: remotePeerName,
+          platform: remotePlatform,
+          host: target.host,
+          port: target.port,
+          fingerprint: remoteFingerprint,
+          durationKey: controllerTargetPeer?.durationKey || target.durationKey,
+        };
 
-        if (!isAlreadyTrusted && !pinToUse) {
-          setControllerState({
-            status: 'PAIRING_REQUIRED',
-            peerId: remotePeerId,
-            peerName: remotePeerName,
-            host: target.host,
-            port: target.port,
-            fingerprint: remoteFingerprint,
-            platform: remotePlatform,
-          });
-          const submitted = await new Promise<{ pin: string; duration: TrustDurationKey } | null>((res) => {
-            pendingPinResolver = res;
-          });
-          if (!submitted || socket.destroyed || controllerTlsSocket !== socket) {
-            return;
-          }
-          pinToUse = submitted.pin;
-          if (controllerTargetPeer) controllerTargetPeer.durationKey = submitted.duration;
-        }
-
+        // Always send auth_proof immediately (matching Wifi_link WiFiLinkClient.kt)
+        // so Host auto-trust / same-LAN auto-accept completes without stalling for PIN.
         if (!socket.destroyed) {
           socket.write(
             encodeControlPacket({
               type: 'auth_proof',
               peerId: identity.peerId,
               signatureBase64: sig,
-              pinCode: pinToUse || null,
+              pinCode: target.pin || null,
             })
+          );
+          addProtocolLog(
+            'OUT',
+            'TLS_WIRE',
+            'auth_proof',
+            target.pin ? `Sending ECDSA proof + 6-digit PIN to ${remotePeerName}` : `Sending ECDSA zero-PIN proof to ${remotePeerName}`
           );
         }
       } else if (msgType === 'auth_result') {
+        socket.setTimeout(0);
         if (msg.awaitingUserApproval) {
           setControllerState({
             status: 'AWAITING_APPROVAL',
@@ -1172,10 +1268,23 @@ function connectToRemotePeer(target: {
           continue;
         }
         if (!msg.accepted) {
-          setControllerState({
-            status: 'ERROR',
-            message: String(msg.reason || 'Authentication rejected by remote host'),
-          });
+          const reason = String(msg.reason || 'Authentication rejected by remote host');
+          if (!target.pin) {
+            setControllerState({
+              status: 'PAIRING_REQUIRED',
+              peerId: remotePeerId,
+              peerName: remotePeerName,
+              host: target.host,
+              port: target.port,
+              fingerprint: remoteFingerprint,
+              platform: remotePlatform,
+            });
+          } else {
+            setControllerState({
+              status: 'ERROR',
+              message: reason,
+            });
+          }
           socket.destroy();
           return;
         }
@@ -1296,6 +1405,14 @@ function connectToRemotePeer(target: {
       controllerTlsSocket = null;
       if (controllerState.status === 'CONNECTED') {
         disconnectController('Remote closed connection');
+      } else if (
+        controllerState.status === 'CONNECTING' ||
+        controllerState.status === 'AWAITING_APPROVAL'
+      ) {
+        setControllerState({
+          status: 'ERROR',
+          message: `Connection closed by ${target.host}:${target.port}`,
+        });
       }
     }
   });
@@ -1387,9 +1504,16 @@ async function startServer() {
     });
   });
 
-  app.post('/api/lan/rescan', (_req, res) => {
+  app.post('/api/lan/rescan', async (_req, res) => {
     lanDiscovery.broadcastProbeAndBeacon();
-    res.json({ peers: getDiscoveredPeersList() });
+    await new Promise((r) => setTimeout(r, 420));
+    if (getDiscoveredPeersList().length === 0) {
+      await lanDiscovery.sweepSubnetTlsPeers();
+    }
+    const peers = getDiscoveredPeersList();
+    broadcastWs('peers:updated', peers);
+    maybeAutoConnectTrustedLanPeer(peers);
+    res.json({ peers });
   });
 
   app.post('/api/network/probe', (req, res) => {
@@ -1749,7 +1873,7 @@ async function startServer() {
 
   app.post('/api/files/folder', (req, res) => {
     try {
-      const parentRel = String(req.body?.relativePath || '');
+      const parentRel = String(req.body?.relativePath ?? req.body?.parentPath ?? '');
       const name = String(req.body?.name || '').trim().replace(/[^\w.\- ]/g, '_');
       if (!name) {
         res.status(400).json({ error: 'Folder name required' });
@@ -2009,6 +2133,7 @@ async function startServer() {
     const peerId = String(req.body?.peerId || `${host}:${port}`);
     const deviceName = String(req.body?.deviceName || `${host}:${port}`);
     const platform = (String(req.body?.platform || 'ANDROID_PHONE') as DevicePlatform);
+    const fingerprint = typeof req.body?.fingerprint === 'string' ? req.body.fingerprint : undefined;
     const pin = typeof req.body?.pin === 'string' && req.body.pin.trim() ? req.body.pin.trim() : undefined;
 
     if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
@@ -2016,7 +2141,7 @@ async function startServer() {
       return;
     }
 
-    connectToRemotePeer({ peerId, deviceName, platform, host, port, pin, durationKey });
+    connectToRemotePeer({ peerId, deviceName, platform, host, port, fingerprint, pin, durationKey });
     res.json(controllerState);
   });
 
@@ -2031,14 +2156,29 @@ async function startServer() {
     if (pendingPinResolver) {
       pendingPinResolver({ pin, duration });
       pendingPinResolver = null;
+      res.json({ ok: true });
+      return;
     }
-    res.json({ ok: true });
+    if (lastPairingTarget) {
+      connectToRemotePeer({
+        ...lastPairingTarget,
+        pin,
+        durationKey: duration,
+      });
+      res.json({ ok: true });
+      return;
+    }
+    res.status(400).json({ error: 'No pending pairing target. Select a peer to connect first.' });
   });
 
   app.post('/api/remote/auto-connect', async (_req, res) => {
     lanDiscovery.broadcastProbeAndBeacon();
-    await new Promise((r) => setTimeout(r, 450));
-    const peers = getDiscoveredPeersList();
+    await new Promise((r) => setTimeout(r, 420));
+    let peers = getDiscoveredPeersList();
+    if (peers.length === 0) {
+      await lanDiscovery.sweepSubnetTlsPeers();
+      peers = getDiscoveredPeersList();
+    }
     if (controllerState.status === 'CONNECTED') {
       res.json({
         ok: true,
@@ -2048,14 +2188,26 @@ async function startServer() {
       });
       return;
     }
-    const candidate =
-      peers.find((p) => p.peerId !== identity.peerId && p.trustStatus === 'TRUSTED_ACTIVE') ||
+    let candidate =
       peers.find(
         (p) =>
           p.peerId !== identity.peerId &&
+          p.trustStatus === 'TRUSTED_ACTIVE'
+      ) ||
+      peers.find(
+        (p) =>
+          p.peerId !== identity.peerId &&
+          p.trustStatus !== 'REVOKED' &&
           (isSameSubnetIpv4(p.host) || p.discoverySource === 'WS_BRIDGE')
       ) ||
-      peers.find((p) => p.peerId !== identity.peerId);
+      peers.find((p) => p.peerId !== identity.peerId && p.trustStatus !== 'REVOKED');
+
+    if (!candidate) {
+      candidate = (await probeSavedTrustedPeersForAutoConnect()) ?? undefined;
+      if (candidate) {
+        peers = [...peers, candidate];
+      }
+    }
 
     if (!candidate) {
       res.json({
@@ -2063,7 +2215,7 @@ async function startServer() {
         matchedPeer: null,
         controllerState,
         peers,
-        message: 'No active Wi-Fi, Hotspot, or LAN peers responded on UDP 47899 yet.',
+        message: 'No active Wi-Fi, Hotspot, mDNS, or TLS 49152 peers responded on the network yet.',
       });
       return;
     }
@@ -2175,12 +2327,12 @@ async function startServer() {
     controllerTlsSocket.write(
       encodeControlPacket({
         type: 'file_action_request',
-        action: 'MKDIR',
+        action: 'CREATE_FOLDER',
         relativePath: parentRel,
         argument: folderName,
       })
     );
-    addProtocolLog('OUT', 'TLS_WIRE', 'file_action_request', `MKDIR ${parentRel ? `${parentRel}/` : ''}${folderName}`);
+    addProtocolLog('OUT', 'TLS_WIRE', 'file_action_request', `CREATE_FOLDER ${parentRel ? `${parentRel}/` : ''}${folderName}`);
     res.json({ ok: true });
   });
 
@@ -2635,6 +2787,39 @@ async function startServer() {
         console.warn('Auto-start LAN host skipped:', err);
       }
     }
+
+    // Initial background subnet sweep + periodic auto-connect loop
+    setTimeout(async () => {
+      if (getDiscoveredPeersList().length === 0) {
+        await lanDiscovery.sweepSubnetTlsPeers();
+      }
+      const peers = getDiscoveredPeersList();
+      if (peers.length > 0) {
+        broadcastWs('peers:updated', peers);
+        maybeAutoConnectTrustedLanPeer(peers);
+      } else if (controllerState.status === 'IDLE') {
+        const savedPeer = await probeSavedTrustedPeersForAutoConnect();
+        if (savedPeer) {
+          maybeAutoConnectTrustedLanPeer([savedPeer]);
+        }
+      }
+    }, 2000);
+
+    setInterval(async () => {
+      if (!store.state.preferences.autoReconnectTrusted) return;
+      if (controllerState.status === 'CONNECTED' || controllerState.status === 'CONNECTING' || controllerState.status === 'PAIRING_REQUIRED' || controllerState.status === 'AWAITING_APPROVAL') {
+        return;
+      }
+      const peers = getDiscoveredPeersList();
+      if (peers.length > 0) {
+        maybeAutoConnectTrustedLanPeer(peers);
+      } else {
+        const savedPeer = await probeSavedTrustedPeersForAutoConnect();
+        if (savedPeer) {
+          maybeAutoConnectTrustedLanPeer([savedPeer]);
+        }
+      }
+    }, 5000);
   });
 }
 

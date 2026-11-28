@@ -128,7 +128,7 @@ export function NetworkInfoView({
                 Same Wi-Fi, Hotspot & LAN Devices ({discoveredPeers.length})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                UDP 47899 beacon scanner automatically detects Android APKs & laptops across Wi-Fi, Mobile Hotspot, and Ethernet LAN.
+                UDP 47899, mDNS 5353 & TLS 49152 subnet scanner automatically detects Wifi_link Android APKs & desktops on Wi-Fi, Hotspot, and LAN.
               </p>
             </div>
           </div>

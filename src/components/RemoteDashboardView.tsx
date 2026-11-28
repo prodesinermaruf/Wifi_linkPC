@@ -751,7 +751,7 @@ export function RemoteDashboardView({
                       Discovered Wi-Fi, Hotspot & LAN Peers
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      UDP 47899 beacons & connected WebSocket mobile devices
+                      UDP 47899, mDNS 5353, Subnet Scan & Mobile Bridge
                     </p>
                   </div>
                 </div>
@@ -845,7 +845,11 @@ export function RemoteDashboardView({
                           </p>
                           <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
                             {peer.platform} · {peer.host}:{peer.port} · {peer.discoverySource} ·{' '}
-                            {peer.trustStatus === 'TRUSTED_ACTIVE' ? 'Trusted' : 'Needs PIN'}
+                            {peer.trustStatus === 'TRUSTED_ACTIVE'
+                              ? 'Trusted'
+                              : preferences.autoApproveSameLan
+                              ? 'Same-LAN Auto'
+                              : 'Needs PIN'}
                           </p>
                         </div>
                       </div>

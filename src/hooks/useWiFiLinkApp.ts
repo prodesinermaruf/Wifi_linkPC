@@ -138,6 +138,8 @@ export function useWiFiLinkApp() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const nextAudioTimeRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+  const prevRemoteStatusRef = useRef<RemoteConnectionState['status']>('IDLE');
+  const prevMobileCountRef = useRef<number>(0);
 
   localPathRef.current = localPath;
   audioStateRef.current = audioState;
@@ -258,9 +260,19 @@ export function useWiFiLinkApp() {
           case 'host:state':
             setHostState(msg.payload as HostStateSnapshot);
             break;
-          case 'remote:state':
-            setRemoteState(msg.payload as RemoteConnectionState);
+          case 'remote:state': {
+            const nextState = msg.payload as RemoteConnectionState;
+            if (nextState.status === 'CONNECTED' && prevRemoteStatusRef.current !== 'CONNECTED') {
+              pushToast(
+                'success',
+                `Connected to ${nextState.metrics.peerName}`,
+                `${nextState.metrics.host}:${nextState.metrics.port} · ${nextState.metrics.tlsProtocol}`
+              );
+            }
+            prevRemoteStatusRef.current = nextState.status;
+            setRemoteState(nextState);
             break;
+          }
           case 'trusted:updated':
             setTrustedPeers(msg.payload as TrustedPeerRecord[]);
             break;
@@ -402,9 +414,20 @@ export function useWiFiLinkApp() {
           case 'protocol:logs_cleared':
             setProtocolLogs([]);
             break;
-          case 'anytime:state':
-            setAnytimeMobile(msg.payload as AnytimeMobileState);
+          case 'anytime:state': {
+            const nextAnytime = msg.payload as AnytimeMobileState;
+            if (nextAnytime.connectedMobiles.length > prevMobileCountRef.current) {
+              const latest = nextAnytime.connectedMobiles[nextAnytime.connectedMobiles.length - 1];
+              pushToast(
+                'success',
+                'Mobile Controller Connected',
+                latest ? `${latest.deviceName} (${latest.ip})` : 'Phone linked via LAN/Hotspot'
+              );
+            }
+            prevMobileCountRef.current = nextAnytime.connectedMobiles.length;
+            setAnytimeMobile(nextAnytime);
             break;
+          }
           case 'desktop:command': {
             const cmd = msg.payload as MobileCommandPayload & {
               fromDevice?: string;

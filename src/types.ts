@@ -152,7 +152,7 @@ export interface DiscoveredPeer {
   trustStatus: TrustStatus;
   trustExpiresAtMs: number | null;
   lastSeenMs: number;
-  discoverySource: 'UDP_LAN' | 'WS_BRIDGE' | 'MANUAL';
+  discoverySource: 'UDP_LAN' | 'MDNS' | 'SUBNET_SCAN' | 'WS_BRIDGE' | 'MANUAL';
   connectionKind?: NetworkConnectionKind;
 }
 
