@@ -18,7 +18,6 @@ import {
   QrCode,
   Settings,
   Shield,
-  Smartphone,
   Sun,
   UserCircle2,
   Wifi,
@@ -28,8 +27,6 @@ import { useEffect, useState } from 'react';
 import { AccountAuthView } from './components/AccountAuthView';
 import { DesktopDownloadModal } from './components/DesktopDownloadModal';
 import { HostView } from './components/HostView';
-import { MobileAnytimeControlView } from './components/MobileAnytimeControlView';
-import { MobileRemoteControllerView } from './components/MobileRemoteControllerView';
 import { NetworkInfoView } from './components/NetworkInfoView';
 import { RemoteDashboardView, type RemoteSubTab } from './components/RemoteDashboardView';
 import { RemoteViewerModal } from './components/RemoteViewerModal';
@@ -43,7 +40,6 @@ type AppRoute =
   | 'speed'
   | 'history'
   | 'network'
-  | 'mobile-control'
   | 'host'
   | 'account';
 
@@ -55,10 +51,6 @@ interface NavTab {
 
 export default function App() {
   const app = useWiFiLinkApp();
-  const [mobileMode, setMobileMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('mobile') === '1';
-  });
   const [activeRoute, setActiveRoute] = useState<AppRoute>('remote');
   const [remoteSubTab, setRemoteSubTab] = useState<RemoteSubTab>('devices');
   const [requestedRemoteModal, setRequestedRemoteModal] = useState<'qr' | 'manual' | null>(null);
@@ -100,12 +92,12 @@ export default function App() {
     }
   }, [activeRoute, app.loading, role]);
 
-  // Execute incoming commands from paired Anytime Mobile controllers
+  // Execute incoming remote commands from connected WiFiLink Android / Desktop controllers
   useEffect(() => {
     const cmd = app.incomingMobileCommand;
-    if (!cmd || mobileMode) return;
+    if (!cmd) return;
 
-    const from = cmd.fromDevice || 'Mobile';
+    const from = cmd.fromDevice || 'Remote Controller';
 
     if (cmd.kind === 'cursor_move') {
       setRemoteCursor((prev) => ({
@@ -231,22 +223,7 @@ export default function App() {
         focusables[(idx + 1) % Math.max(1, focusables.length)]?.focus();
       }
     }
-  }, [app.incomingMobileCommand, app.runSpeedTest, mobileMode, role]);
-
-  // Sync live desktop tab & speed status to attached mobile controllers
-  useEffect(() => {
-    if (mobileMode || app.anytimeMobile.connectedMobiles.length === 0) return;
-    app.syncDesktopStateToMobiles({
-      activeRoute,
-      liveSpeedState: app.liveSpeedState,
-    });
-  }, [
-    activeRoute,
-    app.anytimeMobile.connectedMobiles.length,
-    app.liveSpeedState,
-    app.syncDesktopStateToMobiles,
-    mobileMode,
-  ]);
+  }, [app.incomingMobileCommand, app.runSpeedTest, role]);
 
   const handleQuickConnectPeer = (peer: DiscoveredPeer, duration: TrustDurationKey) => {
     if (role !== 'ADVANCED') {
@@ -278,26 +255,11 @@ export default function App() {
     }
   };
 
-  if (mobileMode) {
-    return (
-      <MobileRemoteControllerView
-        onExitMobileMode={() => {
-          setMobileMode(false);
-          const url = new URL(window.location.href);
-          url.searchParams.delete('mobile');
-          url.searchParams.delete('pin');
-          window.history.replaceState({}, '', url.pathname + url.search);
-        }}
-      />
-    );
-  }
-
   const navTabs: NavTab[] =
     role === 'LOGGED_OUT'
       ? [
           { id: 'speed', label: 'Speed', icon: Gauge },
           { id: 'network', label: 'Network', icon: Globe },
-          { id: 'mobile-control', label: 'Mobile Control', icon: Smartphone },
           { id: 'account', label: 'Account', icon: UserCircle2 },
         ]
       : role === 'NORMAL'
@@ -305,7 +267,6 @@ export default function App() {
           { id: 'speed', label: 'Speed', icon: Gauge },
           { id: 'history', label: 'History', icon: History },
           { id: 'network', label: 'Network', icon: Globe },
-          { id: 'mobile-control', label: 'Mobile Control', icon: Smartphone },
           { id: 'account', label: 'Account', icon: UserCircle2 },
         ]
       : [
@@ -313,7 +274,6 @@ export default function App() {
           { id: 'speed', label: 'Speed', icon: Gauge },
           { id: 'history', label: 'History', icon: History },
           { id: 'network', label: 'Network', icon: Globe },
-          { id: 'mobile-control', label: 'Mobile Control', icon: Smartphone },
           { id: 'host', label: 'Host', icon: Cast },
           { id: 'account', label: 'Account', icon: UserCircle2 },
         ];
@@ -338,10 +298,14 @@ export default function App() {
     ? app.speedHistory.filter((s) => s.username === app.currentUser?.username)
     : [];
 
-  const isLiveConnected =
-    app.remoteState.status === 'CONNECTED' ||
-    app.hostState.discoverable ||
-    app.anytimeMobile.connectedMobiles.length > 0;
+  const hasActivePeerSession =
+    app.remoteState.status === 'CONNECTED' || Boolean(app.hostState.activeClient);
+  const isLiveConnected = hasActivePeerSession || app.hostState.discoverable;
+  const connectionBadgeLabel = hasActivePeerSession
+    ? 'Connected'
+    : app.hostState.discoverable
+    ? 'LAN Ready'
+    : 'Standby';
 
   const remoteSidebarItems: { id: RemoteSubTab; label: string; icon: typeof Folder }[] = [
     { id: 'devices', label: 'Remote', icon: MonitorSmartphone },
@@ -383,111 +347,98 @@ export default function App() {
       {/* Scrollable Middle Navigation + Quick Connect + Telemetry */}
       <div className="flex-1 overflow-y-auto pr-0.5 space-y-3.5 min-h-0">
         {role === 'ADVANCED' ? (
-          <>
-            {/* Primary Remote Access Navigation matching visual reference */}
-            <nav className="space-y-1" aria-label="Remote workspace navigation">
-              {remoteSidebarItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeRoute === 'remote' && remoteSubTab === item.id;
+          <nav className="space-y-1" aria-label="Primary navigation">
+            {remoteSidebarItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeRoute === 'remote' && remoteSubTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveRoute('remote');
+                    setRemoteSubTab(item.id);
+                    setSidebarOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-all text-left ${
+                    active
+                      ? 'wl-btn-primary'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#182238] hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="leading-snug truncate">{item.label}</span>
+                </button>
+              );
+            })}
+
+            <div className="my-2 border-t border-slate-200/70 dark:border-[#1E293B]" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveRoute('remote');
+                setRemoteSubTab('devices');
+                setRequestedRemoteModal('qr');
+                setSidebarOpen(false);
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#182238] whitespace-nowrap shrink-0"
+            >
+              <QrCode className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              Pair QR URI
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveRoute('remote');
+                setRemoteSubTab('devices');
+                setRequestedRemoteModal('manual');
+                setSidebarOpen(false);
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#182238] whitespace-nowrap shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              Manual IP Connect
+            </button>
+
+            <div className="my-2 border-t border-slate-200/70 dark:border-[#1E293B]" />
+
+            {navTabs
+              .filter((t) => t.id !== 'remote' && t.id !== 'account')
+              .map((tab) => {
+                const Icon = tab.icon;
+                const active = activeRoute === tab.id;
                 return (
                   <button
-                    key={item.id}
+                    key={tab.id}
                     type="button"
                     onClick={() => {
-                      setActiveRoute('remote');
-                      setRemoteSubTab(item.id);
+                      setActiveRoute(tab.id);
                       setSidebarOpen(false);
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-all text-left ${
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                       active
                         ? 'wl-btn-primary'
                         : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#182238] hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="leading-snug truncate">{item.label}</span>
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span>{tab.label}</span>
+                    </span>
+                    {tab.id === 'network' && app.discoveredPeers.length > 0 && (
+                      <span
+                        className={`text-[11px] font-mono tabular-nums ${
+                          active ? 'text-white/90' : 'text-blue-600 dark:text-[#60A5FA]'
+                        }`}
+                      >
+                        {app.discoveredPeers.length}
+                      </span>
+                    )}
                   </button>
                 );
               })}
-            </nav>
-
-            {/* Quick Pair & Manual IP triggers */}
-            <div className="pt-2 border-t border-slate-200/70 dark:border-[#1E293B] space-y-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveRoute('remote');
-                  setRequestedRemoteModal('qr');
-                  setSidebarOpen(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#182238] whitespace-nowrap shrink-0"
-              >
-                <QrCode className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                Pair QR URI
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveRoute('remote');
-                  setRequestedRemoteModal('manual');
-                  setSidebarOpen(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#182238] whitespace-nowrap shrink-0"
-              >
-                <Link2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                Manual IP Connect
-              </button>
-            </div>
-
-            {/* Utility Routes (Speed, History, Network, Mobile Control, Host) */}
-            <div className="pt-2 border-t border-slate-200/70 dark:border-[#1E293B] space-y-0.5">
-              {navTabs
-                .filter((t) => t.id !== 'remote' && t.id !== 'account')
-                .map((tab) => {
-                  const Icon = tab.icon;
-                  const active = activeRoute === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveRoute(tab.id);
-                        setSidebarOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'wl-btn-primary'
-                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#182238] hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span>{tab.label}</span>
-                      </span>
-                      {tab.id === 'mobile-control' &&
-                        app.anytimeMobile.connectedMobiles.length > 0 && (
-                          <span
-                            className={`text-[11px] font-mono tabular-nums ${
-                              active ? 'text-white/90' : 'text-emerald-600 dark:text-emerald-400'
-                            }`}
-                          >
-                            {app.anytimeMobile.connectedMobiles.length}
-                          </span>
-                        )}
-                      {tab.id === 'network' && app.discoveredPeers.length > 0 && (
-                        <span
-                          className={`text-[11px] font-mono tabular-nums ${
-                            active ? 'text-white/90' : 'text-blue-600 dark:text-[#60A5FA]'
-                          }`}
-                        >
-                          {app.discoveredPeers.length}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-            </div>
-          </>
+          </nav>
         ) : (
           <nav className="space-y-1" aria-label="Primary navigation">
             {navTabs.map((tab) => {
@@ -523,11 +474,15 @@ export default function App() {
             <span className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isLiveConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                  hasActivePeerSession
+                    ? 'bg-emerald-500'
+                    : app.hostState.discoverable
+                    ? 'bg-emerald-400'
+                    : 'bg-amber-500'
                 }`}
               />
               <span className={isLiveConnected ? 'text-emerald-700 dark:text-emerald-400' : ''}>
-                {isLiveConnected ? 'Connected' : 'Standby'}
+                {connectionBadgeLabel}
               </span>
             </span>
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-600/15 text-blue-700 dark:bg-[#2563EB]/25 dark:text-[#60A5FA]">
@@ -714,24 +669,17 @@ export default function App() {
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isLiveConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                  hasActivePeerSession
+                    ? 'bg-emerald-500'
+                    : app.hostState.discoverable
+                    ? 'bg-emerald-400'
+                    : 'bg-amber-500'
                 }`}
               />
               <span className={isLiveConnected ? 'text-emerald-700 dark:text-emerald-400' : ''}>
-                {isLiveConnected ? 'Connected' : 'Standby'}
+                {connectionBadgeLabel}
               </span>
               <Wifi className="w-3.5 h-3.5 text-blue-600 dark:text-[#38BDF8]" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveRoute('mobile-control')}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
-            >
-              <Smartphone className="w-3.5 h-3.5 text-blue-600 dark:text-[#60A5FA]" />
-              {app.anytimeMobile.connectedMobiles.length > 0
-                ? `${app.anytimeMobile.connectedMobiles.length} Phone Linked`
-                : 'Pair Phone'}
             </button>
 
             <button
@@ -794,20 +742,6 @@ export default function App() {
                 />
               )}
 
-              {activeRoute === 'mobile-control' && (
-                <MobileAnytimeControlView
-                  deviceName={app.preferences.deviceName}
-                  localIpv4={app.localIpv4}
-                  anytimeMobile={app.anytimeMobile}
-                  mobileCommandHistory={app.mobileCommandHistory}
-                  onToggleAnytime={app.toggleAnytimeMobile}
-                  onRotatePin={app.rotateAnytimePin}
-                  onRevokeToken={app.revokeMobileToken}
-                  onSendScreenFrame={app.sendHostScreenFrame}
-                  onOpenMobilePreview={() => setMobileMode(true)}
-                />
-              )}
-
               {activeRoute === 'remote' && role === 'ADVANCED' && (
                 <RemoteDashboardView
                   activeSubTab={remoteSubTab}
@@ -840,7 +774,6 @@ export default function App() {
                   onSubmitPin={app.submitPairingPin}
                   onDisconnect={app.disconnectRemote}
                   onOpenViewer={(viewOnly) => setViewerOpen({ open: true, viewOnly })}
-                  onOpenMobileBridge={() => setActiveRoute('mobile-control')}
                   onOpenHostMode={() => setActiveRoute('host')}
                   onUpdatePeerDuration={app.updatePeerTrustDuration}
                   onRevokePeer={app.revokePeer}

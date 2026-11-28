@@ -320,7 +320,7 @@ Quick Start:
    - Windows: Double-click start-windows.bat (or run start-windows.ps1)
    - macOS:   Double-click start-macos.command (or chmod +x start-macos.command && ./start-macos.command)
 3. Connect phones/laptops to the same Wi-Fi router, Mobile Hotspot, or Ethernet LAN:
-   - Web & Anytime Mobile Controller: http://<YOUR_LAN_IP>:3000/?mobile=1
+   - Desktop Dashboard: http://<YOUR_LAN_IP>:3000/
    - Encrypted TLS WireProtocol Port: TCP 49152
    - Auto-Discovery Beacon Port: UDP 47899
 `;

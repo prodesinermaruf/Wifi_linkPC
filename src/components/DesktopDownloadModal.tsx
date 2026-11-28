@@ -303,7 +303,7 @@ export function DesktopDownloadModal({
               </p>
               <p className="flex items-center gap-1.5 text-[11px] text-slate-400">
                 <Wifi className="w-3 h-3 text-emerald-500 shrink-0" />
-                Mobile browser controller URL: http://{activeIp}:{activePort}/?mobile=1
+                Auto-discovery active on NSD _wifilink._tcp, UDP 47899 &amp; TLS {hostPort}.
               </p>
             </div>
           </div>

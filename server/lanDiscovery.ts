@@ -680,12 +680,46 @@ export class LanDiscoveryService {
   }
 
   private upsertDiscoveredPeer(nextPeer: UdpDiscoveredPeer) {
+    const cleanHost = nextPeer.host.replace(/^::ffff:/i, '').trim();
+    const local = this.getLocalBeacon();
+    if (nextPeer.peerId === local.peerId) return;
+
+    // Ignore packets echoed from our own local interfaces on the same host port
+    const ownIps = new Set(
+      inspectNetworkTopology()
+        .interfaces.filter((i) => i.family === 'IPv4')
+        .map((i) => i.address)
+    );
+    if ((cleanHost === '127.0.0.1' || ownIps.has(cleanHost)) && nextPeer.port === local.port) {
+      return;
+    }
+
+    // Deduplicate if mDNS unresolved instance name ("WiFiLink-xxxx") and full UDP UUID share the same host:port
+    for (const [existingId, existingPeer] of this.peers.entries()) {
+      if (
+        existingId !== nextPeer.peerId &&
+        existingPeer.host === cleanHost &&
+        existingPeer.port === nextPeer.port
+      ) {
+        if (nextPeer.peerId.startsWith('WiFiLink-') && !existingId.startsWith('WiFiLink-')) {
+          existingPeer.lastSeenMs = nextPeer.lastSeenMs;
+          if (!existingPeer.fingerprint && nextPeer.fingerprint) {
+            existingPeer.fingerprint = nextPeer.fingerprint;
+          }
+          this.onPeersChanged(this.getPeers());
+          return;
+        }
+        this.peers.delete(existingId);
+      }
+    }
+
     const existing = this.peers.get(nextPeer.peerId);
-    // Preserve richer fingerprint/name if one source had empty fp
     const merged: UdpDiscoveredPeer = {
       ...nextPeer,
+      host: cleanHost,
       fingerprint: nextPeer.fingerprint || existing?.fingerprint || '',
-      deviceName: nextPeer.deviceName || existing?.deviceName || `${nextPeer.host}:${nextPeer.port}`,
+      deviceName:
+        nextPeer.deviceName || existing?.deviceName || `${cleanHost}:${nextPeer.port}`,
     };
     this.peers.set(merged.peerId, merged);
     if (!existing || existing.host !== merged.host || existing.port !== merged.port) {

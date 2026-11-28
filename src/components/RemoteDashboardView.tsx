@@ -117,7 +117,6 @@ interface RemoteDashboardViewProps {
   onSubmitPin: (pin: string, duration: TrustDurationKey) => void;
   onDisconnect: () => void;
   onOpenViewer: (viewOnly: boolean) => void;
-  onOpenMobileBridge: () => void;
   onOpenHostMode: () => void;
   onUpdatePeerDuration: (peerId: string, duration: TrustDurationKey) => void;
   onRevokePeer: (peerId: string) => void;
@@ -184,7 +183,6 @@ export function RemoteDashboardView({
   onSubmitPin,
   onDisconnect,
   onOpenViewer,
-  onOpenMobileBridge,
   onOpenHostMode,
   onUpdatePeerDuration,
   onRevokePeer,
@@ -225,6 +223,7 @@ export function RemoteDashboardView({
     setInternalSubTab(tab);
     onChangeSubTab?.(tab);
   };
+  void setSubTab;
 
   const [fileSource, setFileSource] = useState<'local' | 'remote'>('local');
   const [showManualModal, setShowManualModal] = useState(false);
@@ -568,60 +567,8 @@ export function RemoteDashboardView({
     setIsRecording(false);
   };
 
-  const subTabs = [
-    { id: 'devices', label: 'Devices & Connect', icon: Monitor },
-    { id: 'files', label: 'File Manager', icon: Folder },
-    { id: 'audio', label: 'Audio & Recorder', icon: Mic },
-    { id: 'controls', label: 'Apps, Screen Time & Settings', icon: LayoutGrid },
-    { id: 'trusted', label: 'Trusted & History', icon: Shield },
-  ] as const;
-
   return (
     <div className="slide-enter space-y-5">
-      {/* Horizontal sub-navigation bar shown on non-File-Manager views */}
-      {subTab !== 'files' && (
-        <div className="bg-white dark:bg-[#0F1624] border border-slate-200 dark:border-[#1E293B] rounded-xl p-1.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-          <div className="flex items-center gap-1 overflow-x-auto">
-            {subTabs.map(({ id, label, icon: Icon }) => {
-              const active = subTab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setSubTab(id)}
-                  className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'wl-btn-primary'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#182238] hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-2 px-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowQrModal(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#141D2F] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2840] whitespace-nowrap shrink-0"
-            >
-              <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-[#38BDF8]" />
-              Pair QR URI
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowManualModal(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#141D2F] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2840] whitespace-nowrap shrink-0"
-            >
-              <Link2 className="w-3.5 h-3.5 text-blue-600 dark:text-[#60A5FA]" />
-              Manual IP
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Active Remote Session Banner */}
       {remoteState.status !== 'IDLE' && (
@@ -751,7 +698,7 @@ export function RemoteDashboardView({
                       Discovered Wi-Fi, Hotspot & LAN Peers
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      UDP 47899, mDNS 5353, Subnet Scan & Mobile Bridge
+                      UDP 47899 · mDNS 5353 · Subnet Scan Auto-Connect
                     </p>
                   </div>
                 </div>
@@ -823,7 +770,7 @@ export function RemoteDashboardView({
                       No peers discovered on Wi-Fi, Hotspot, or LAN yet
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      Open Host Mode on your WiFiLink Android APK (UDP 47899) or open the Mobile Remote tab on your phone on the same Wi-Fi/Hotspot network, then click Rescan LAN.
+                      Open Host Mode or Auto-Connect on your WiFiLink Android APK on the same Wi-Fi/Hotspot network (NSD _wifilink._tcp · UDP 47899), or tap Pair QR URI / Manual IP Connect in the sidebar.
                     </p>
                   </div>
                 </div>
@@ -988,27 +935,28 @@ export function RemoteDashboardView({
                 <div className="flex items-center gap-2">
                   <Crown className="w-4 h-4 text-amber-500 shrink-0" />
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                    Anytime Mobile Link
+                    Host Mode &amp; Quick Pair
                   </h3>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Zero-PIN pairing & Host Mode QR
+                  Direct Android APK &amp; Desktop LAN link
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={onOpenMobileBridge}
+                    onClick={onOpenHostMode}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
                   >
-                    Mobile Control
+                    Open Host Mode
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={onOpenHostMode}
+                    onClick={() => setShowQrModal(true)}
                     className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B253B] whitespace-nowrap shrink-0"
                   >
-                    Host QR
+                    <QrCode className="w-3.5 h-3.5" />
+                    Pair QR
                   </button>
                 </div>
               </div>

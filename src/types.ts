@@ -326,7 +326,7 @@ export type MobileCommandPayload =
   | { kind: 'clipboard_push'; text: string }
   | {
       kind: 'switch_tab';
-      tab: 'speed' | 'history' | 'network' | 'mobile-control' | 'remote' | 'host' | 'account';
+      tab: 'speed' | 'history' | 'network' | 'remote' | 'host' | 'account';
     }
   | { kind: 'run_speed_test' }
   | { kind: 'system_action'; action: SystemActionType };

@@ -225,9 +225,9 @@ function buildMinimalSelfSignedX509(
   const name = derSeq(
     derSet(derSeq(derOid('2.5.4.3'), derTag(0x0c, Buffer.from(commonName, 'utf8'))))
   );
-  const now = new Date();
-  const later = new Date(now.getTime() + 3650 * 24 * 60 * 60 * 1000);
-  const validity = derSeq(derUtcTime(now), derUtcTime(later));
+  const notBefore = new Date(Date.UTC(2020, 0, 1, 0, 0, 0));
+  const notAfter = new Date(Date.UTC(2049, 11, 31, 23, 59, 59));
+  const validity = derSeq(derUtcTime(notBefore), derUtcTime(notAfter));
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
 
   const tbs = derSeq(
@@ -259,8 +259,27 @@ export function loadOrCreateDesktopIdentity(configDir: string): DesktopIdentity 
   if (fs.existsSync(idPath) && fs.existsSync(certPath) && fs.existsSync(keyPath)) {
     try {
       const meta = JSON.parse(fs.readFileSync(idPath, 'utf8')) as { peerId: string };
-      const certPem = fs.readFileSync(certPath, 'utf8');
+      let certPem = fs.readFileSync(certPath, 'utf8');
       const keyPem = fs.readFileSync(keyPath, 'utf8');
+      const parsedCert = new crypto.X509Certificate(certPem);
+      // Re-sign using existing keypair if old cert has NotBefore after 2024 (clock skew fix for real Android phones)
+      if (parsedCert.validFromDate.getTime() > Date.UTC(2024, 0, 1)) {
+        const privateKey = crypto.createPrivateKey(keyPem);
+        const publicKey = crypto.createPublicKey(privateKey);
+        certPem = buildMinimalSelfSignedX509(
+          `WiFiLink-${meta.peerId.slice(0, 12)}`,
+          publicKey,
+          privateKey
+        );
+        const updatedFp = computeCertFingerprintFromPem(certPem);
+        fs.writeFileSync(certPath, certPem, 'utf8');
+        fs.writeFileSync(
+          idPath,
+          JSON.stringify({ peerId: meta.peerId, fingerprint: updatedFp }, null, 2),
+          'utf8'
+        );
+        return { peerId: meta.peerId, certPem, keyPem, fingerprint: updatedFp };
+      }
       const fingerprint = computeCertFingerprintFromPem(certPem);
       return { peerId: meta.peerId, certPem, keyPem, fingerprint };
     } catch {
