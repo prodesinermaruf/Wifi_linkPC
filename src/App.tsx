@@ -6,6 +6,7 @@ import {
   ChevronsRight,
   Copy,
   Crown,
+  Download,
   Folder,
   Gauge,
   Globe,
@@ -652,6 +653,15 @@ export default function App() {
             >
               <Wifi className="w-3.5 h-3.5" />
               <span>{connectionBadgeLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDownloadModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-blue-500 dark:text-[#38BDF8]" />
+              <span>Linux App</span>
             </button>
 
             <button

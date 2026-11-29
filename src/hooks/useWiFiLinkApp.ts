@@ -446,8 +446,8 @@ export function useWiFiLinkApp() {
             break;
           }
           case 'remote:slot_video': {
-            const v = msg.payload as { slotIndex?: number; base64?: string };
-            if (typeof v.slotIndex === 'number' && v.base64) {
+            const v = msg.payload as { slotIndex?: number; base64?: string; codec?: string };
+            if (typeof v.slotIndex === 'number' && v.base64 && v.codec !== 'h264') {
               const url = `data:image/jpeg;base64,${v.base64}`;
               setSlotScreenFrames((prev) => {
                 const next = [...prev];
@@ -461,8 +461,10 @@ export function useWiFiLinkApp() {
             break;
           }
           case 'remote:video': {
-            const v = msg.payload as { base64?: string };
-            if (v.base64) setLatestScreenFrame(`data:image/jpeg;base64,${v.base64}`);
+            const v = msg.payload as { base64?: string; codec?: string };
+            if (v.base64 && v.codec !== 'h264') {
+              setLatestScreenFrame(`data:image/jpeg;base64,${v.base64}`);
+            }
             break;
           }
           case 'remote:screen_frame': {

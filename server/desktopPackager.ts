@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 
 export type DesktopArtifactId =
   | 'linux-installer'
+  | 'linux-deb'
   | 'portable-tar-gz'
   | 'windows-zip'
   | 'linux-launcher'
@@ -114,7 +115,13 @@ function buildZipBuffer(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localChunks, centralDir, eocd]);
 }
 
-function createTarHeader(filePath: string, size: number, mode: number, isDir = false): Buffer {
+function createTarHeader(
+  filePath: string,
+  size: number,
+  mode: number,
+  isDir = false,
+  ownerName = 'root'
+): Buffer {
   const header = Buffer.alloc(512, 0);
   const cleanName = filePath.replace(/\\/g, '/').slice(0, 99);
   header.write(cleanName, 0, 'utf8');
@@ -128,6 +135,8 @@ function createTarHeader(filePath: string, size: number, mode: number, isDir = f
   header.write(isDir ? '5' : '0', 156, 'ascii');
   header.write('ustar\0', 257, 'ascii');
   header.write('00', 263, 'ascii');
+  header.write(ownerName, 265, 'ascii');
+  header.write(ownerName, 297, 'ascii');
 
   let sum = 0;
   for (let i = 0; i < 512; i++) {
@@ -155,6 +164,115 @@ function buildTarGzBuffer(entries: ZipEntry[]): Buffer {
   return zlib.gzipSync(Buffer.concat(chunks), { level: 6 });
 }
 
+function buildArEntry(filename: string, data: Buffer, mode = '100644'): Buffer {
+  const header = Buffer.alloc(60, 0x20);
+  const nameField = (filename.endsWith('/') ? filename : `${filename}`).slice(0, 16);
+  header.write(nameField, 0, 'ascii');
+  header.write(String(Math.floor(Date.now() / 1000)).slice(0, 12), 16, 'ascii');
+  header.write('0', 28, 'ascii');
+  header.write('0', 34, 'ascii');
+  header.write(mode.slice(0, 8), 40, 'ascii');
+  header.write(String(data.length).slice(0, 10), 48, 'ascii');
+  header.write('`\n', 58, 'ascii');
+  const pad = data.length % 2 === 1 ? Buffer.from('\n', 'ascii') : Buffer.alloc(0);
+  return Buffer.concat([header, data, pad]);
+}
+
+function buildDebPackage(appEntries: ZipEntry[], iconSvg: Buffer): Buffer {
+  const installPrefix = './opt/wifilink-desktop';
+  const dataEntries: ZipEntry[] = appEntries.map((entry) => ({
+    name: `${installPrefix}/${entry.name.replace(/^wifilink-desktop\//, '')}`,
+    data: entry.data,
+    mode: entry.mode ?? 0o644,
+  }));
+
+  const desktopEntry = `[Desktop Entry]
+Name=WiFiLink Remote Access
+Comment=Wi-Fi, Hotspot & LAN Remote Desktop, Screen Control and File Manager
+Exec=/opt/wifilink-desktop/start-linux.sh
+Icon=wifilink
+Terminal=false
+Type=Application
+Categories=Network;RemoteAccess;Utility;
+`;
+
+  const cliWrapper = `#!/usr/bin/env bash
+exec /opt/wifilink-desktop/start-linux.sh "$@"
+`;
+
+  dataEntries.push(
+    {
+      name: './usr/share/applications/wifilink.desktop',
+      data: Buffer.from(desktopEntry, 'utf8'),
+      mode: 0o644,
+    },
+    {
+      name: './usr/share/icons/hicolor/scalable/apps/wifilink.svg',
+      data: iconSvg,
+      mode: 0o644,
+    },
+    {
+      name: './usr/local/bin/wifilink',
+      data: Buffer.from(cliWrapper, 'utf8'),
+      mode: 0o755,
+    }
+  );
+
+  const dataTarGz = buildTarGzBuffer(dataEntries);
+  const installedKb = Math.max(
+    1,
+    Math.ceil(dataEntries.reduce((acc, item) => acc + item.data.length, 0) / 1024)
+  );
+
+  const controlFile = `Package: wifilink-desktop
+Version: 1.0.0
+Section: net
+Priority: optional
+Architecture: all
+Depends: nodejs (>= 18.0.0) | nodejs
+Maintainer: WiFiLink <support@wifilink.local>
+Installed-Size: ${installedKb}
+Description: WiFiLink Remote Access & LAN File Manager
+ Cross-platform desktop companion for WiFiLink Android devices over shared
+ Wi-Fi, mobile hotspot, or Ethernet LAN using TLS 49152 and UDP 47899.
+`;
+
+  const postinst = `#!/usr/bin/env bash
+set -e
+chmod +x /opt/wifilink-desktop/start-linux.sh /usr/local/bin/wifilink || true
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+exit 0
+`;
+
+  const controlTarGz = buildTarGzBuffer([
+    { name: './control', data: Buffer.from(controlFile, 'utf8'), mode: 0o644 },
+    { name: './postinst', data: Buffer.from(postinst, 'utf8'), mode: 0o755 },
+  ]);
+
+  return Buffer.concat([
+    Buffer.from('!<arch>\n', 'ascii'),
+    buildArEntry('debian-binary', Buffer.from('2.0\n', 'ascii')),
+    buildArEntry('control.tar.gz', controlTarGz),
+    buildArEntry('data.tar.gz', dataTarGz),
+  ]);
+}
+
+function getLatestMtimeRecursive(targetPath: string): number {
+  if (!fs.existsSync(targetPath)) return 0;
+  const st = fs.statSync(targetPath);
+  if (st.isFile()) return st.mtimeMs;
+  if (!st.isDirectory()) return 0;
+  let newest = st.mtimeMs;
+  for (const item of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    if (item.name === 'node_modules' || item.name === 'dist' || item.name === 'dist-desktop') continue;
+    const childMtime = getLatestMtimeRecursive(path.join(targetPath, item.name));
+    if (childMtime > newest) newest = childMtime;
+  }
+  return newest;
+}
+
 function collectFilesRecursive(dir: string, prefix: string, out: ZipEntry[]) {
   if (!fs.existsSync(dir)) return;
   for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -175,10 +293,16 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 PORT="\${PORT:-${defaultPort}}"
 
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+if [ -s "$HOME/.nvm/nvm.sh" ] && ! command -v node >/dev/null 2>&1; then
+  # shellcheck disable=SC1090
+  . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
+fi
+
 if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 18+ is required. Attempting package manager detection..."
+  echo "Node.js 18+ is required."
   if command -v apt-get >/dev/null 2>&1; then
-    echo "Run: sudo apt-get update && sudo apt-get install -y nodejs npm"
+    echo "Run: sudo apt-get update && sudo apt-get install -y nodejs"
   elif command -v dnf >/dev/null 2>&1; then
     echo "Run: sudo dnf install -y nodejs"
   elif command -v pacman >/dev/null 2>&1; then
@@ -195,7 +319,7 @@ cd "$APP_DIR"
 export NODE_ENV=production
 export PORT="$PORT"
 
-if ! curl -fsS "http://127.0.0.1:\${PORT}/api/health" >/dev/null 2>&1; then
+if ! (command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:\${PORT}/api/health" >/dev/null 2>&1); then
   nohup node "$APP_DIR/wifilink-server.cjs" > "$APP_DIR/wifilink.log" 2>&1 &
   SERVER_PID=$!
   echo "Starting WiFiLink Desktop (PID $SERVER_PID) on port $PORT..."
@@ -343,44 +467,56 @@ export async function ensureDesktopBuildReady(workspaceRoot: string): Promise<{
   serverBundlePath: string;
 }> {
   const distDir = path.join(workspaceRoot, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
   const outDir = path.join(workspaceRoot, 'dist-desktop');
   const serverBundlePath = path.join(outDir, 'wifilink-server.cjs');
   const serverEntry = path.join(workspaceRoot, 'server.ts');
 
-  const now = Date.now();
-  const serverMtime = fs.existsSync(serverEntry) ? fs.statSync(serverEntry).mtimeMs : 0;
-  const distExists = fs.existsSync(path.join(distDir, 'index.html'));
-  const bundleFresh =
-    fs.existsSync(serverBundlePath) &&
-    fs.statSync(serverBundlePath).mtimeMs >= serverMtime &&
-    now - cachedBundleReadyMs < 60_000;
+  const clientSrcMtime = Math.max(
+    getLatestMtimeRecursive(path.join(workspaceRoot, 'src')),
+    getLatestMtimeRecursive(path.join(workspaceRoot, 'index.html'))
+  );
+  const serverSrcMtime = Math.max(
+    getLatestMtimeRecursive(serverEntry),
+    getLatestMtimeRecursive(path.join(workspaceRoot, 'server'))
+  );
 
-  if (distExists && bundleFresh) {
+  const distMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
+  const distFresh = distMtime > 0 && distMtime >= clientSrcMtime;
+  const bundleMtime = fs.existsSync(serverBundlePath) ? fs.statSync(serverBundlePath).mtimeMs : 0;
+  const bundleFresh =
+    bundleMtime > 0 &&
+    bundleMtime >= serverSrcMtime &&
+    Date.now() - cachedBundleReadyMs < 300_000;
+
+  if (distFresh && bundleFresh) {
     return { distDir, serverBundlePath };
   }
 
   if (!cachedBundlePromise) {
     cachedBundlePromise = (async () => {
       fs.mkdirSync(outDir, { recursive: true });
-      if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      if (!distFresh) {
         const viteBin = path.join(workspaceRoot, 'node_modules', '.bin', 'vite');
         await execFileAsync(viteBin, ['build'], { cwd: workspaceRoot, timeout: 120_000 });
       }
-      const esbuildBin = path.join(workspaceRoot, 'node_modules', '.bin', 'esbuild');
-      await execFileAsync(
-        esbuildBin,
-        [
-          serverEntry,
-          '--bundle',
-          '--platform=node',
-          '--format=cjs',
-          '--target=node18',
-          '--external:vite',
-          '--minify',
-          `--outfile=${serverBundlePath}`,
-        ],
-        { cwd: workspaceRoot, timeout: 60_000 }
-      );
+      if (!bundleFresh) {
+        const esbuildBin = path.join(workspaceRoot, 'node_modules', '.bin', 'esbuild');
+        await execFileAsync(
+          esbuildBin,
+          [
+            serverEntry,
+            '--bundle',
+            '--platform=node',
+            '--format=cjs',
+            '--target=node18',
+            '--external:vite',
+            '--minify',
+            `--outfile=${serverBundlePath}`,
+          ],
+          { cwd: workspaceRoot, timeout: 60_000 }
+        );
+      }
       cachedBundleReadyMs = Date.now();
     })().finally(() => {
       cachedBundlePromise = null;
@@ -470,6 +606,14 @@ fi
       filename: 'wifilink-desktop-windows-all.zip',
       mimeType: 'application/zip',
       content: buildZipBuffer(entries),
+    };
+  }
+
+  if (artifactId === 'linux-deb') {
+    return {
+      filename: 'wifilink-desktop_1.0.0_all.deb',
+      mimeType: 'application/vnd.debian.binary-package',
+      content: buildDebPackage(entries, Buffer.from(scripts.iconSvg, 'utf8')),
     };
   }
 

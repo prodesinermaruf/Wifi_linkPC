@@ -1533,12 +1533,17 @@ function connectToRemotePeer(
 
     for (const pkt of packets) {
       if (pkt.kind === 'video') {
+        const isJpeg =
+          (pkt.flags & (1 << 16)) !== 0 ||
+          (pkt.data.length >= 2 && pkt.data[0] === 0xff && pkt.data[1] === 0xd8);
         const videoPayload = {
           slotIndex: slot.slotIndex,
           peerId: remotePeerId,
           width: pkt.width,
           height: pkt.height,
           rotation: pkt.rotation,
+          flags: pkt.flags,
+          codec: isJpeg ? 'jpeg' : 'h264',
           bytes: pkt.data.length,
           base64: pkt.data.toString('base64'),
         };
@@ -3283,6 +3288,7 @@ async function startServer() {
     const artifact = req.params.artifact as DesktopArtifactId;
     const allowed: DesktopArtifactId[] = [
       'linux-installer',
+      'linux-deb',
       'portable-tar-gz',
       'windows-zip',
       'linux-launcher',

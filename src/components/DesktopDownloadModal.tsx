@@ -74,6 +74,7 @@ export function DesktopDownloadModal({
   };
 
   const linuxInstallCmd = 'chmod +x wifilink-linux-installer.sh && ./wifilink-linux-installer.sh';
+  const linuxCurlCmd = `curl -fsSL "http://${activeIp}:${activePort}/api/downloads/linux-installer" -o wifilink-linux-installer.sh && chmod +x wifilink-linux-installer.sh && ./wifilink-linux-installer.sh`;
   const macCmd = 'tar -xzf wifilink-desktop-linux-macos.tar.gz && cd wifilink-desktop && chmod +x start-macos.command && ./start-macos.command';
   const winCmd = 'Extract wifilink-desktop-windows-all.zip & double-click start-windows.bat';
 
@@ -94,10 +95,10 @@ export function DesktopDownloadModal({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate">
-                Download & Run Desktop App
+                Download & Run Linux / Desktop App
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Standalone cross-platform bundles · No npm install required
+                Standalone bundles · Connects automatically with WiFiLink Android
               </p>
             </div>
           </div>
@@ -111,7 +112,7 @@ export function DesktopDownloadModal({
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-5 space-y-4">
           {/* OS Switcher */}
           <div className="grid grid-cols-3 gap-2">
             {(
@@ -139,59 +140,67 @@ export function DesktopDownloadModal({
           </div>
 
           {selectedOs === 'linux' && (
-            <div className="space-y-4">
+            <div className="space-y-3">
               <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0E1525] border border-slate-200 dark:border-[#22304A] space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Universal Linux Installer (.sh)
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                      Works on Ubuntu, Debian, Linux Mint, Pop!_OS, Fedora, Arch, Manjaro, openSUSE, Kali & Alpine (x64 & ARM64). Registers desktop menu icon & CLI command <span className="font-mono text-slate-700 dark:text-slate-300">wifilink</span>.
-                    </p>
-                  </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Linux Packages (.sh, .deb, .tar.gz)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    Runs on Ubuntu, Debian, Mint, Pop!_OS, Fedora, Arch, Manjaro, openSUSE, Kali &amp; Alpine (x64 &amp; ARM64). Registers desktop menu icon &amp; CLI command <span className="font-mono text-slate-700 dark:text-slate-300">wifilink</span>.
+                  </p>
                 </div>
-                <div className="flex flex-wrap gap-2.5">
+                <div className="flex flex-wrap gap-2">
                   <a
                     href="/api/downloads/linux-installer"
                     download="wifilink-linux-installer.sh"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Download Linux Installer (.sh)
+                    Linux Installer (.sh)
+                  </a>
+                  <a
+                    href="/api/downloads/linux-deb"
+                    download="wifilink-desktop_1.0.0_all.deb"
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-contrast whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Ubuntu / Debian (.deb)
                   </a>
                   <a
                     href="/api/downloads/portable-tar-gz"
                     download="wifilink-desktop-linux-macos.tar.gz"
-                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
-                    Portable Archive (.tar.gz)
+                    Portable (.tar.gz)
                   </a>
                   <a
                     href="/api/downloads/linux-launcher"
                     download="wifilink-linux-window.sh"
-                    className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
-                    Window Shortcut (.sh)
+                    Shortcut (.sh)
                   </a>
                 </div>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                  <span>Run in any Linux terminal:</span>
+                  <span>Run after downloading (.sh or .deb):</span>
                   <button
                     type="button"
-                    onClick={() => copyCommand(linuxInstallCmd)}
+                    onClick={() => copyCommand(linuxCurlCmd)}
                     className="inline-flex items-center gap-1 text-blue-600 dark:text-[#60A5FA] hover:underline"
                   >
                     {copiedCmd ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedCmd ? 'Copied' : 'Copy Command'}
+                    {copiedCmd ? 'Copied One-Liner' : 'Copy One-Line Install'}
                   </button>
                 </div>
-                <pre className="p-3 rounded-xl bg-slate-900 dark:bg-[#0B1120] border border-slate-800 dark:border-[#22304A] text-xs font-mono text-emerald-400 overflow-x-auto">
+                <pre className="p-2.5 rounded-xl bg-slate-900 dark:bg-[#0B1120] border border-slate-800 dark:border-[#22304A] text-[11px] font-mono text-emerald-400 overflow-x-auto">
                   {linuxInstallCmd}
+                  {'\n'}
+                  sudo apt install ./wifilink-desktop_1.0.0_all.deb
                 </pre>
               </div>
             </div>
