@@ -21,6 +21,7 @@ import type {
   RemoteAudioState,
   RemoteConnectionState,
   RemoteFileEntry,
+  RemoteSlotSnapshot,
   ScreenTimePolicy,
   SpeedTestRecord,
   SystemActionType,
@@ -91,6 +92,13 @@ export function useWiFiLinkApp() {
     incomingPairing: null,
   });
   const [remoteState, setRemoteState] = useState<RemoteConnectionState>({ status: 'IDLE' });
+  const [remoteSlots, setRemoteSlots] = useState<RemoteConnectionState[]>([
+    { status: 'IDLE' },
+    { status: 'IDLE' },
+    { status: 'IDLE' },
+    { status: 'IDLE' },
+  ]);
+  const [activeRemoteSlot, setActiveRemoteSlot] = useState<number>(0);
   const [localFiles, setLocalFiles] = useState<RemoteFileEntry[]>([]);
   const [localPath, setLocalPath] = useState('');
   const [remoteFiles, setRemoteFiles] = useState<RemoteFileEntry[]>([]);
@@ -109,6 +117,12 @@ export function useWiFiLinkApp() {
   const [lanScanning, setLanScanning] = useState(false);
   const [protocolLogs, setProtocolLogs] = useState<ProtocolLogEntry[]>([]);
   const [latestScreenFrame, setLatestScreenFrame] = useState<string | null>(null);
+  const [slotScreenFrames, setSlotScreenFrames] = useState<(string | null)[]>([
+    null,
+    null,
+    null,
+    null,
+  ]);
   const [localIpv4, setLocalIpv4] = useState<string>('127.0.0.1');
   const [anytimeMobile, setAnytimeMobile] = useState<AnytimeMobileState>({
     enabled: true,
@@ -139,10 +153,13 @@ export function useWiFiLinkApp() {
   const nextAudioTimeRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const prevRemoteStatusRef = useRef<RemoteConnectionState['status']>('IDLE');
+  const prevSlotStatusesRef = useRef<RemoteConnectionState['status'][]>(['IDLE', 'IDLE', 'IDLE', 'IDLE']);
+  const activeSlotRef = useRef<number>(0);
   const prevMobileCountRef = useRef<number>(0);
 
   localPathRef.current = localPath;
   audioStateRef.current = audioState;
+  activeSlotRef.current = activeRemoteSlot;
 
   const dismissToast = useCallback(() => {
     if (toastTimerRef.current) {
@@ -204,6 +221,16 @@ export function useWiFiLinkApp() {
         setScreenTimePolicy(data.screenTimePolicy);
         setHostState(data.hostState);
         setRemoteState(data.controllerState);
+        if (Array.isArray(data.controllerSlots)) {
+          const idle: RemoteConnectionState = { status: 'IDLE' };
+          const normalized: RemoteConnectionState[] = [0, 1, 2, 3].map(
+            (i) =>
+              (data.controllerSlots as RemoteSlotSnapshot[]).find((s) => s.slotIndex === i)
+                ?.state ?? idle
+          );
+          setRemoteSlots(normalized);
+          prevSlotStatusesRef.current = normalized.map((s) => s.status);
+        }
         setInstalledApps(data.desktopApps || []);
         setRecordings(data.recordings || []);
         setProtocolLogs(data.protocolLogs || []);
@@ -262,15 +289,35 @@ export function useWiFiLinkApp() {
             break;
           case 'remote:state': {
             const nextState = msg.payload as RemoteConnectionState;
-            if (nextState.status === 'CONNECTED' && prevRemoteStatusRef.current !== 'CONNECTED') {
-              pushToast(
-                'success',
-                `Connected to ${nextState.metrics.peerName}`,
-                `${nextState.metrics.host}:${nextState.metrics.port} · ${nextState.metrics.tlsProtocol}`
-              );
-            }
             prevRemoteStatusRef.current = nextState.status;
             setRemoteState(nextState);
+            break;
+          }
+          case 'remote:slots_state': {
+            const snaps = msg.payload as RemoteSlotSnapshot[];
+            if (!Array.isArray(snaps)) break;
+            const idle: RemoteConnectionState = { status: 'IDLE' };
+            const nextArr: RemoteConnectionState[] = [0, 1, 2, 3].map(
+              (i) => snaps.find((s) => s.slotIndex === i)?.state ?? idle
+            );
+            nextArr.forEach((st, idx) => {
+              if (st.status === 'CONNECTED' && prevSlotStatusesRef.current[idx] !== 'CONNECTED') {
+                pushToast(
+                  'success',
+                  `Screen ${idx + 1} Connected · ${st.metrics.peerName}`,
+                  `${st.metrics.host}:${st.metrics.port} · ${st.metrics.tlsProtocol}`
+                );
+              }
+            });
+            prevSlotStatusesRef.current = nextArr.map((s) => s.status);
+            setRemoteSlots(nextArr);
+            setSlotScreenFrames((prev) =>
+              prev.map((frame, idx) => (nextArr[idx]?.status === 'IDLE' ? null : frame))
+            );
+            const focused = nextArr[activeSlotRef.current];
+            if (focused) {
+              setRemoteState(focused);
+            }
             break;
           }
           case 'trusted:updated':
@@ -395,6 +442,21 @@ export function useWiFiLinkApp() {
               }
             } catch {
               // ignore malformed PCM audio packet
+            }
+            break;
+          }
+          case 'remote:slot_video': {
+            const v = msg.payload as { slotIndex?: number; base64?: string };
+            if (typeof v.slotIndex === 'number' && v.base64) {
+              const url = `data:image/jpeg;base64,${v.base64}`;
+              setSlotScreenFrames((prev) => {
+                const next = [...prev];
+                next[v.slotIndex!] = url;
+                return next;
+              });
+              if (v.slotIndex === activeSlotRef.current) {
+                setLatestScreenFrame(url);
+              }
             }
             break;
           }
@@ -856,7 +918,23 @@ export function useWiFiLinkApp() {
     if (res.ok) setHostState(await res.json());
   }, []);
 
-  // Remote Controller actions
+  // Remote Controller actions (4-slot aware)
+  const selectRemoteSlot = useCallback(
+    async (slotIndex: number) => {
+      const clamped = Math.max(0, Math.min(3, slotIndex));
+      setActiveRemoteSlot(clamped);
+      activeSlotRef.current = clamped;
+      setRemoteState(remoteSlots[clamped] || { status: 'IDLE' });
+      setLatestScreenFrame(slotScreenFrames[clamped] || null);
+      await fetch('/api/remote/active-slot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slotIndex: clamped }),
+      }).catch(() => {});
+    },
+    [remoteSlots, slotScreenFrames]
+  );
+
   const connectManualPeer = useCallback(
     async (params: {
       peerId?: string;
@@ -866,19 +944,28 @@ export function useWiFiLinkApp() {
       port: number;
       pin?: string;
       durationKey: TrustDurationKey;
+      slotIndex?: number;
     }) => {
+      const targetSlot = params.slotIndex ?? activeSlotRef.current;
       try {
         const res = await fetch('/api/remote/connect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(params),
+          body: JSON.stringify({ ...params, slotIndex: targetSlot }),
         });
         const data = await res.json();
         if (!res.ok) {
           pushToast('error', 'Connection Failed', data.error || 'Could not connect to peer.');
           return;
         }
-        setRemoteState(data);
+        setRemoteSlots((prev) => {
+          const next = [...prev];
+          next[targetSlot] = data;
+          return next;
+        });
+        if (targetSlot === activeSlotRef.current) {
+          setRemoteState(data);
+        }
       } catch {
         pushToast('error', 'Connection Failed', 'Unable to reach local server.');
       }
@@ -886,29 +973,41 @@ export function useWiFiLinkApp() {
     [pushToast]
   );
 
-  const connectQrUri = useCallback(async (qrUri: string, durationKey: TrustDurationKey) => {
-    try {
-      const res = await fetch('/api/remote/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ qrUri, durationKey }),
-      });
-      const data = await res.json();
-      if (!res.ok) return { ok: false, error: data.error as string };
-      setRemoteState(data);
-      return { ok: true };
-    } catch {
-      return { ok: false, error: 'Failed to submit QR URI.' };
-    }
-  }, []);
+  const connectQrUri = useCallback(
+    async (qrUri: string, durationKey: TrustDurationKey, slotIndex?: number) => {
+      const targetSlot = slotIndex ?? activeSlotRef.current;
+      try {
+        const res = await fetch('/api/remote/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ qrUri, durationKey, slotIndex: targetSlot }),
+        });
+        const data = await res.json();
+        if (!res.ok) return { ok: false, error: data.error as string };
+        setRemoteSlots((prev) => {
+          const next = [...prev];
+          next[targetSlot] = data;
+          return next;
+        });
+        if (targetSlot === activeSlotRef.current) {
+          setRemoteState(data);
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Failed to submit QR URI.' };
+      }
+    },
+    []
+  );
 
   const submitPairingPin = useCallback(
-    async (pin: string, durationKey: TrustDurationKey) => {
+    async (pin: string, durationKey: TrustDurationKey, slotIndex?: number) => {
+      const targetSlot = slotIndex ?? activeSlotRef.current;
       try {
         const res = await fetch('/api/remote/submit-pin', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin, durationKey }),
+          body: JSON.stringify({ pin, durationKey, slotIndex: targetSlot }),
         });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
@@ -921,24 +1020,69 @@ export function useWiFiLinkApp() {
     [pushToast]
   );
 
-  const disconnectRemote = useCallback(async () => {
-    const res = await fetch('/api/remote/disconnect', { method: 'POST' });
-    if (res.ok) setRemoteState(await res.json());
-  }, []);
-
-  const sendRemoteControl = useCallback(async (payload: Record<string, unknown>) => {
-    await fetch('/api/remote/input', {
+  const disconnectRemote = useCallback(async (slotIndex?: number) => {
+    const targetSlot = slotIndex ?? activeSlotRef.current;
+    const res = await fetch('/api/remote/disconnect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ slotIndex: targetSlot }),
     });
+    if (res.ok) {
+      const data = await res.json();
+      setRemoteSlots((prev) => {
+        const next = [...prev];
+        next[targetSlot] = data;
+        return next;
+      });
+      setSlotScreenFrames((prev) => {
+        const next = [...prev];
+        next[targetSlot] = null;
+        return next;
+      });
+      if (targetSlot === activeSlotRef.current) {
+        setRemoteState(data);
+        setLatestScreenFrame(null);
+      }
+    }
   }, []);
 
-  const sendSystemAction = useCallback(async (action: SystemActionType) => {
+  const disconnectAllRemote = useCallback(async () => {
+    const res = await fetch('/api/remote/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true }),
+    });
+    if (res.ok) {
+      setRemoteSlots([
+        { status: 'IDLE' },
+        { status: 'IDLE' },
+        { status: 'IDLE' },
+        { status: 'IDLE' },
+      ]);
+      setSlotScreenFrames([null, null, null, null]);
+      setRemoteState({ status: 'IDLE' });
+      setLatestScreenFrame(null);
+    }
+  }, []);
+
+  const sendRemoteControl = useCallback(
+    async (payload: Record<string, unknown>, slotIndex?: number) => {
+      const targetSlot = slotIndex ?? activeSlotRef.current;
+      await fetch('/api/remote/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, slotIndex: targetSlot }),
+      });
+    },
+    []
+  );
+
+  const sendSystemAction = useCallback(async (action: SystemActionType, slotIndex?: number) => {
+    const targetSlot = slotIndex ?? activeSlotRef.current;
     await fetch('/api/remote/system-action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, slotIndex: targetSlot }),
     });
   }, []);
 
@@ -1150,38 +1294,64 @@ export function useWiFiLinkApp() {
     }
   }, []);
 
-  const triggerAutoConnectLan = useCallback(async () => {
-    setLanScanning(true);
-    try {
-      const res = await fetch('/api/remote/auto-connect', { method: 'POST' });
-      const data = await res.json();
-      if (Array.isArray(data.peers)) {
-        setDiscoveredPeers(data.peers);
+  const triggerAutoConnectLan = useCallback(
+    async (options?: { slotIndex?: number; connectAll?: boolean }) => {
+      setLanScanning(true);
+      try {
+        const res = await fetch('/api/remote/auto-connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slotIndex: options?.slotIndex ?? activeSlotRef.current,
+            connectAll: Boolean(options?.connectAll),
+          }),
+        });
+        const data = await res.json();
+        if (Array.isArray(data.peers)) {
+          setDiscoveredPeers(data.peers);
+        }
+        if (Array.isArray(data.controllerSlots)) {
+          const idle: RemoteConnectionState = { status: 'IDLE' };
+          const nextArr: RemoteConnectionState[] = [0, 1, 2, 3].map(
+            (i) =>
+              (data.controllerSlots as RemoteSlotSnapshot[]).find((s) => s.slotIndex === i)
+                ?.state ?? idle
+          );
+          setRemoteSlots(nextArr);
+        }
+        if (data.controllerState) {
+          setRemoteState(data.controllerState);
+        }
+        if (data.alreadyConnected) {
+          pushToast('success', 'Already Connected on LAN', 'Encrypted session is active.');
+        } else if (data.ok && options?.connectAll) {
+          pushToast(
+            'success',
+            `Connecting Multi-Device Screens`,
+            `${data.connectedCount || 1} device(s) paired into Quad Monitor`
+          );
+        } else if (data.ok && data.matchedPeer) {
+          pushToast(
+            'success',
+            `Auto-Connecting ${data.matchedPeer.deviceName}`,
+            `${data.matchedPeer.host}:${data.matchedPeer.port}`
+          );
+        } else {
+          pushToast(
+            'info',
+            'Same-Network Scan Complete',
+            data.message ||
+              'Enable Host Mode or Mobile Control on your other device on the same Wi-Fi/Hotspot.'
+          );
+        }
+      } catch {
+        pushToast('error', 'Auto-Connect Failed', 'Could not trigger local network scan.');
+      } finally {
+        setLanScanning(false);
       }
-      if (data.controllerState) {
-        setRemoteState(data.controllerState);
-      }
-      if (data.alreadyConnected) {
-        pushToast('success', 'Already Connected on LAN', 'Encrypted session is active.');
-      } else if (data.ok && data.matchedPeer) {
-        pushToast(
-          'success',
-          `Auto-Connecting ${data.matchedPeer.deviceName}`,
-          `${data.matchedPeer.host}:${data.matchedPeer.port}`
-        );
-      } else {
-        pushToast(
-          'info',
-          'Same-Network Scan Complete',
-          data.message || 'Enable Host Mode or Mobile Control on your other device on the same Wi-Fi/Hotspot.'
-        );
-      }
-    } catch {
-      pushToast('error', 'Auto-Connect Failed', 'Could not trigger local network scan.');
-    } finally {
-      setLanScanning(false);
-    }
-  }, [pushToast]);
+    },
+    [pushToast]
+  );
 
   const probeNetworkPeer = useCallback(
     async (host: string, port: number): Promise<PeerProbeResult> => {
@@ -1426,6 +1596,9 @@ export function useWiFiLinkApp() {
     screenTimePolicy,
     hostState,
     remoteState,
+    remoteSlots,
+    activeRemoteSlot,
+    slotScreenFrames,
     localFiles,
     localPath,
     remoteFiles,
@@ -1486,10 +1659,12 @@ export function useWiFiLinkApp() {
     denyHostPairing,
     setHostScreenSharing,
     emergencyStopHost,
+    selectRemoteSlot,
     connectManualPeer,
     connectQrUri,
     submitPairingPin,
     disconnectRemote,
+    disconnectAllRemote,
     sendRemoteControl,
     sendSystemAction,
     updatePeerTrustDuration,

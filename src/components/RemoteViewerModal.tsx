@@ -175,12 +175,12 @@ export function RemoteViewerModal({
   return (
     <div className="fixed inset-0 z-50 bg-[#0B1120]/95 text-slate-100 flex flex-col">
       {/* Top Viewer Telemetry Bar */}
-      <header className="px-5 py-3 border-b border-[#22304A] bg-[#141D2F] flex flex-wrap items-center justify-between gap-4">
+      <header className="px-5 py-3 border-b border-[#22304A] bg-[#0D1424] flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg border border-[#22304A] hover:bg-[#142544] text-slate-200"
+            className="p-2 rounded-lg border border-[#22304A] bg-[#0E1525] hover:bg-[#1B263B] text-slate-200"
             aria-label="Exit viewer"
           >
             <X className="w-4 h-4" />
@@ -203,19 +203,19 @@ export function RemoteViewerModal({
             type="button"
             disabled={!latestScreenFrame}
             onClick={handleScreenshot}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#22304A] text-slate-200 hover:bg-[#142544] disabled:opacity-40 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#22304A] bg-[#141D2F] text-slate-200 hover:bg-[#1B263B] disabled:opacity-40 whitespace-nowrap shrink-0"
           >
-            <Camera className="w-3.5 h-3.5 text-[#2B7FFF]" />
+            <Camera className="w-3.5 h-3.5 text-[#38BDF8]" />
             Screenshot
           </button>
 
           <button
             type="button"
             onClick={() => onToggleAudio(!audioState.enabled, audioState.source)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border whitespace-nowrap shrink-0 ${
               audioState.enabled
                 ? 'border-[#2B7FFF] bg-[#142544] text-[#60A5FA]'
-                : 'border-[#22304A] text-slate-200 hover:bg-[#142544]'
+                : 'border-[#22304A] bg-[#141D2F] text-slate-200 hover:bg-[#1B263B]'
             }`}
           >
             <Headphones className="w-3.5 h-3.5" />
@@ -226,7 +226,7 @@ export function RemoteViewerModal({
             <button
               type="button"
               onClick={() => onSetAudioMuted(!audioState.muted)}
-              className="p-2 rounded-lg border border-[#22304A] text-slate-200 hover:bg-[#142544]"
+              className="p-2 rounded-lg border border-[#22304A] bg-[#0E1525] text-slate-200 hover:bg-[#1B263B]"
               aria-label="Mute remote audio"
             >
               {audioState.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
@@ -234,14 +234,14 @@ export function RemoteViewerModal({
           )}
 
           {!viewOnly && (
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B1120] border border-[#22304A]">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onToggleTouchMode('DIRECT_TOUCH')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border whitespace-nowrap shrink-0 ${
                   touchMode === 'DIRECT_TOUCH'
-                    ? 'wl-btn-primary'
-                    : 'text-slate-300'
+                    ? 'wl-btn-primary border-transparent'
+                    : 'border-[#22304A] bg-[#141D2F] text-slate-300 hover:bg-[#1B263B]'
                 }`}
               >
                 <MousePointer className="w-3.5 h-3.5" />
@@ -250,10 +250,10 @@ export function RemoteViewerModal({
               <button
                 type="button"
                 onClick={() => onToggleTouchMode('TRACKPAD_CURSOR')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border whitespace-nowrap shrink-0 ${
                   touchMode === 'TRACKPAD_CURSOR'
-                    ? 'wl-btn-primary'
-                    : 'text-slate-300'
+                    ? 'wl-btn-primary border-transparent'
+                    : 'border-[#22304A] bg-[#141D2F] text-slate-300 hover:bg-[#1B263B]'
                 }`}
               >
                 <Touchpad className="w-3.5 h-3.5" />
@@ -268,7 +268,7 @@ export function RemoteViewerModal({
               onDisconnect();
               onClose();
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
           >
             <PhoneOff className="w-3.5 h-3.5" />
             Disconnect
@@ -277,7 +277,7 @@ export function RemoteViewerModal({
       </header>
 
       {/* Interactive Screen / Touch Viewport */}
-      <div className="flex-1 p-4 flex items-center justify-center overflow-hidden">
+      <div className="flex-1 min-h-0 p-3 sm:p-4 flex items-center justify-center overflow-hidden">
         <div
           ref={surfaceRef}
           onPointerDown={handlePointerDown}
@@ -285,7 +285,7 @@ export function RemoteViewerModal({
           onPointerUp={handlePointerUp}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
-          className="relative w-full max-w-4xl h-full max-h-[68vh] rounded-xl border border-[#22304A] bg-[#141D2F] flex items-center justify-center overflow-hidden cursor-crosshair select-none touch-none"
+          className="relative w-full max-w-5xl h-full rounded-xl border border-[#22304A] bg-[#141D2F] flex items-center justify-center overflow-hidden cursor-crosshair select-none touch-none"
         >
           {latestScreenFrame ? (
             <img

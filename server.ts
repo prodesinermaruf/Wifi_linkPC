@@ -95,14 +95,10 @@ let incomingPairingRequest: IncomingPairingRequest | null = null;
 let pendingApprovalResolver: ((duration: TrustDurationKey | null) => void) | null = null;
 let hostSessionStartedAtMs: number | null = null;
 
-// Controller Mode state (TLS WireProtocol Client or WebSocket Relay Peer)
-let controllerTlsSocket: tls.TLSSocket | null = null;
-let controllerState: RemoteConnectionState = { status: 'IDLE' };
-let controllerSessionStartedAtMs: number | null = null;
-let pendingPinResolver:
-  | ((payload: { pin: string; duration: TrustDurationKey } | null) => void)
-  | null = null;
-let controllerTargetPeer: {
+// Controller Mode state (4 simultaneous TLS WireProtocol / WebSocket Relay slots: 0..3)
+const MAX_REMOTE_SLOTS = 4;
+
+interface ControllerSlotTarget {
   peerId: string;
   deviceName: string;
   platform: DevicePlatform;
@@ -111,18 +107,64 @@ let controllerTargetPeer: {
   fingerprint: string;
   pin?: string;
   durationKey: TrustDurationKey;
-} | null = null;
+}
 
-let lastControllerErrorAtMs = 0;
-let lastPairingTarget: {
-  peerId: string;
-  deviceName: string;
-  platform: DevicePlatform;
-  host: string;
-  port: number;
-  fingerprint: string;
-  durationKey: TrustDurationKey;
-} | null = null;
+interface ControllerSlotInternal {
+  slotIndex: number;
+  socket: tls.TLSSocket | null;
+  state: RemoteConnectionState;
+  sessionStartedAtMs: number | null;
+  pendingPinResolver:
+    | ((payload: { pin: string; duration: TrustDurationKey } | null) => void)
+    | null;
+  targetPeer: ControllerSlotTarget | null;
+  lastErrorAtMs: number;
+  lastPairingTarget: Omit<ControllerSlotTarget, 'pin'> | null;
+}
+
+const controllerSlots: ControllerSlotInternal[] = Array.from(
+  { length: MAX_REMOTE_SLOTS },
+  (_, slotIndex) => ({
+    slotIndex,
+    socket: null,
+    state: { status: 'IDLE' },
+    sessionStartedAtMs: null,
+    pendingPinResolver: null,
+    targetPeer: null,
+    lastErrorAtMs: 0,
+    lastPairingTarget: null,
+  })
+);
+
+let activeSlotIndex = 0;
+let controllerState: RemoteConnectionState = { status: 'IDLE' };
+
+function clampSlotIndex(raw: unknown, fallback = activeSlotIndex): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n >= MAX_REMOTE_SLOTS) {
+    return Math.max(0, Math.min(MAX_REMOTE_SLOTS - 1, fallback));
+  }
+  return n;
+}
+
+function getSlotsStateSnapshot() {
+  return controllerSlots.map((slot) => ({
+    slotIndex: slot.slotIndex,
+    state: slot.state,
+  }));
+}
+
+function getSlotOrFirstConnected(slotIndex?: unknown): ControllerSlotInternal {
+  if (slotIndex !== undefined && slotIndex !== null && slotIndex !== '') {
+    return controllerSlots[clampSlotIndex(slotIndex)];
+  }
+  const active = controllerSlots[activeSlotIndex];
+  if (active.state.status === 'CONNECTED' || active.socket) return active;
+  return (
+    controllerSlots.find((s) => s.state.status === 'CONNECTED' || s.socket || s.targetPeer) ||
+    active
+  );
+}
 
 const protocolLogs: ProtocolLogEntry[] = [];
 const wsClients = new Set<WebSocket>();
@@ -184,16 +226,31 @@ function isSelfHostTarget(host: string, port: number): boolean {
   return inspectNetworkTopology().interfaces.some((iface) => iface.address === clean);
 }
 
+function isPeerActiveInAnySlot(peerId: string, host: string, port: number): boolean {
+  return controllerSlots.some(
+    (s) =>
+      (s.state.status === 'CONNECTED' ||
+        s.state.status === 'CONNECTING' ||
+        s.state.status === 'PAIRING_REQUIRED' ||
+        s.state.status === 'AWAITING_APPROVAL') &&
+      s.targetPeer &&
+      (s.targetPeer.peerId === peerId ||
+        (s.targetPeer.host === host && s.targetPeer.port === port))
+  );
+}
+
 function maybeAutoConnectTrustedLanPeer(peers: DiscoveredPeer[]) {
   if (!store.state.preferences.autoReconnectTrusted) return;
+  const primarySlot = controllerSlots[0];
   const canRetryAfterError =
-    controllerState.status === 'ERROR' && Date.now() - lastControllerErrorAtMs > 8_000;
-  if (controllerState.status !== 'IDLE' && !canRetryAfterError) return;
+    primarySlot.state.status === 'ERROR' && Date.now() - primarySlot.lastErrorAtMs > 8_000;
+  if (primarySlot.state.status !== 'IDLE' && !canRetryAfterError) return;
   const now = Date.now();
   const eligible = peers.filter((p) => {
     if (p.peerId === identity.peerId) return false;
     if (hostActiveClient?.peerId === p.peerId) return false;
     if (isSelfHostTarget(p.host, p.port)) return false;
+    if (isPeerActiveInAnySlot(p.peerId, p.host, p.port)) return false;
     if (p.trustStatus === 'REVOKED') return false;
     const lastTry = autoConnectAttemptTimestamps.get(p.peerId) || 0;
     if (now - lastTry < 12_000) return false;
@@ -216,15 +273,18 @@ function maybeAutoConnectTrustedLanPeer(peers: DiscoveredPeer[]) {
     'auto_connect',
     `Auto-connecting ${candidate.trustStatus === 'TRUSTED_ACTIVE' ? 'trusted' : 'same-LAN'} peer ${candidate.deviceName} (${candidate.host}:${candidate.port})`
   );
-  connectToRemotePeer({
-    peerId: candidate.peerId,
-    deviceName: candidate.deviceName,
-    platform: candidate.platform,
-    host: candidate.host,
-    port: candidate.port,
-    fingerprint: candidate.fingerprint,
-    durationKey: store.state.preferences.defaultTrustDuration,
-  });
+  connectToRemotePeer(
+    {
+      peerId: candidate.peerId,
+      deviceName: candidate.deviceName,
+      platform: candidate.platform,
+      host: candidate.host,
+      port: candidate.port,
+      fingerprint: candidate.fingerprint,
+      durationKey: store.state.preferences.defaultTrustDuration,
+    },
+    0
+  );
 }
 
 async function probeSavedTrustedPeersForAutoConnect(): Promise<DiscoveredPeer | null> {
@@ -1231,23 +1291,36 @@ function startHostTlsServer(): Promise<number> {
   });
 }
 
-function setControllerState(next: RemoteConnectionState) {
+function setControllerState(next: RemoteConnectionState, slotIdx = activeSlotIndex) {
+  const slot = controllerSlots[clampSlotIndex(slotIdx)];
   if (next.status === 'ERROR') {
-    lastControllerErrorAtMs = Date.now();
+    slot.lastErrorAtMs = Date.now();
   }
-  controllerState = next;
-  broadcastWs('remote:state', controllerState);
+  slot.state = next;
+  broadcastWs('remote:slots_state', getSlotsStateSnapshot());
+  if (slot.slotIndex === activeSlotIndex) {
+    controllerState = next;
+    broadcastWs('remote:state', controllerState);
+  }
 }
 
-function disconnectController(reason = 'User disconnected') {
-  if (pendingPinResolver) {
-    const resolvePin = pendingPinResolver;
-    pendingPinResolver = null;
+function disconnectController(reason = 'User disconnected', slotTarget: number | 'all' = activeSlotIndex) {
+  if (slotTarget === 'all') {
+    for (let i = 0; i < MAX_REMOTE_SLOTS; i += 1) {
+      disconnectController(reason, i);
+    }
+    return;
+  }
+
+  const slot = controllerSlots[clampSlotIndex(slotTarget)];
+  if (slot.pendingPinResolver) {
+    const resolvePin = slot.pendingPinResolver;
+    slot.pendingPinResolver = null;
     resolvePin(null);
   }
-  if (controllerTlsSocket) {
-    const oldSock = controllerTlsSocket;
-    controllerTlsSocket = null;
+  if (slot.socket) {
+    const oldSock = slot.socket;
+    slot.socket = null;
     try {
       oldSock.write(encodeControlPacket({ type: 'disconnect', reason }));
       oldSock.destroy();
@@ -1255,53 +1328,58 @@ function disconnectController(reason = 'User disconnected') {
       // ignore
     }
   }
-  if (controllerTargetPeer && controllerSessionStartedAtMs) {
+  if (slot.targetPeer && slot.sessionStartedAtMs) {
     recordConnectionHistory({
-      peerId: controllerTargetPeer.peerId,
-      peerName: controllerTargetPeer.deviceName,
-      platform: controllerTargetPeer.platform,
-      host: controllerTargetPeer.host,
-      port: controllerTargetPeer.port,
+      peerId: slot.targetPeer.peerId,
+      peerName: slot.targetPeer.deviceName,
+      platform: slot.targetPeer.platform,
+      host: slot.targetPeer.host,
+      port: slot.targetPeer.port,
       sessionRole: 'CONTROLLER',
-      startedAtMs: controllerSessionStartedAtMs,
+      startedAtMs: slot.sessionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: reason,
     });
   }
-  controllerSessionStartedAtMs = null;
-  controllerTargetPeer = null;
-  setControllerState({ status: 'IDLE' });
+  slot.sessionStartedAtMs = null;
+  slot.targetPeer = null;
+  setControllerState({ status: 'IDLE' }, slot.slotIndex);
 }
 
-function connectToRemotePeer(target: {
-  peerId: string;
-  deviceName: string;
-  platform: DevicePlatform;
-  host: string;
-  port: number;
-  fingerprint?: string;
-  pin?: string;
-  durationKey: TrustDurationKey;
-}) {
-  // Never tear down an already healthy or connecting session for the exact same peer unless a PIN was manually submitted
+function connectToRemotePeer(
+  target: {
+    peerId: string;
+    deviceName: string;
+    platform: DevicePlatform;
+    host: string;
+    port: number;
+    fingerprint?: string;
+    pin?: string;
+    durationKey: TrustDurationKey;
+  },
+  slotIdx = activeSlotIndex
+) {
+  const slot = controllerSlots[clampSlotIndex(slotIdx)];
+
+  // Never tear down an already healthy or connecting session for the exact same peer in this slot unless a PIN was manually submitted
   if (
     !target.pin &&
-    controllerTlsSocket &&
-    !controllerTlsSocket.destroyed &&
-    controllerTargetPeer &&
-    (controllerState.status === 'CONNECTED' || controllerState.status === 'CONNECTING') &&
-    controllerTargetPeer.host === target.host &&
-    controllerTargetPeer.port === target.port
+    slot.socket &&
+    !slot.socket.destroyed &&
+    slot.targetPeer &&
+    (slot.state.status === 'CONNECTED' || slot.state.status === 'CONNECTING') &&
+    slot.targetPeer.host === target.host &&
+    slot.targetPeer.port === target.port
   ) {
     return;
   }
 
-  disconnectController('Switching peer');
+  disconnectController('Switching peer', slot.slotIndex);
 
   // Check if target is a browser-connected WebSocket Mobile Peer first
   const wsPeer = wsMobilePeers.get(target.peerId);
   if (wsPeer && wsPeer.ws.readyState === WebSocket.OPEN) {
-    controllerTargetPeer = {
+    slot.targetPeer = {
       peerId: wsPeer.peer.peerId,
       deviceName: wsPeer.peer.deviceName,
       platform: wsPeer.peer.platform,
@@ -1311,7 +1389,7 @@ function connectToRemotePeer(target: {
       pin: target.pin,
       durationKey: target.durationKey,
     };
-    controllerSessionStartedAtMs = Date.now();
+    slot.sessionStartedAtMs = Date.now();
     saveTrustedPeer({
       peerId: wsPeer.peer.peerId,
       deviceName: wsPeer.peer.deviceName,
@@ -1339,13 +1417,18 @@ function connectToRemotePeer(target: {
       batteryPercent: 88,
       activeAppName: 'WiFiLink Device',
     };
-    setControllerState({ status: 'CONNECTED', metrics });
-    addProtocolLog('OUT', 'WS_RELAY', 'session_connected', `Paired with ${wsPeer.peer.deviceName}`);
+    setControllerState({ status: 'CONNECTED', metrics }, slot.slotIndex);
+    addProtocolLog(
+      'OUT',
+      'WS_RELAY',
+      'session_connected',
+      `[Slot ${slot.slotIndex + 1}] Paired with ${wsPeer.peer.deviceName}`
+    );
     return;
   }
 
   // Otherwise perform real TLS WireProtocol connection to Android APK or Python Desktop Host
-  controllerTargetPeer = {
+  slot.targetPeer = {
     peerId: target.peerId,
     deviceName: target.deviceName,
     platform: target.platform,
@@ -1356,12 +1439,15 @@ function connectToRemotePeer(target: {
     durationKey: target.durationKey,
   };
 
-  setControllerState({
-    status: 'CONNECTING',
-    peerName: target.deviceName,
-    host: target.host,
-    attempt: 1,
-  });
+  setControllerState(
+    {
+      status: 'CONNECTING',
+      peerName: target.deviceName,
+      host: target.host,
+      attempt: 1,
+    },
+    slot.slotIndex
+  );
 
   const socket = tls.connect(
     {
@@ -1387,11 +1473,16 @@ function connectToRemotePeer(target: {
         protocolVersion: 1,
       };
       socket.write(encodeControlPacket(helloMsg));
-      addProtocolLog('OUT', 'TLS_WIRE', 'hello', `Connecting to ${target.host}:${target.port}`);
+      addProtocolLog(
+        'OUT',
+        'TLS_WIRE',
+        'hello',
+        `[Slot ${slot.slotIndex + 1}] Connecting to ${target.host}:${target.port}`
+      );
     }
   );
 
-  controllerTlsSocket = socket;
+  slot.socket = socket;
   const decoder = new WirePacketDecoder();
   let remotePeerId = target.peerId;
   let remotePeerName = target.deviceName;
@@ -1400,7 +1491,7 @@ function connectToRemotePeer(target: {
 
   const incomingTransfers = new Map<string, { fileName: string; chunks: Buffer[] }>();
   const heartbeatTimer = setInterval(() => {
-    if (controllerTlsSocket === socket && !socket.destroyed && controllerState.status === 'CONNECTED') {
+    if (slot.socket === socket && !socket.destroyed && slot.state.status === 'CONNECTED') {
       try {
         socket.write(encodeControlPacket({ type: 'ping', seq: Date.now(), sentAtMs: Date.now() }));
       } catch {
@@ -1410,12 +1501,20 @@ function connectToRemotePeer(target: {
   }, 1500);
 
   socket.on('timeout', () => {
-    if (controllerTlsSocket === socket && controllerState.status !== 'CONNECTED') {
-      addProtocolLog('IN', 'TLS_WIRE', 'handshake_timeout', `No response from ${target.host}:${target.port}`);
-      setControllerState({
-        status: 'ERROR',
-        message: `Handshake timed out connecting to ${target.host}:${target.port}`,
-      });
+    if (slot.socket === socket && slot.state.status !== 'CONNECTED') {
+      addProtocolLog(
+        'IN',
+        'TLS_WIRE',
+        'handshake_timeout',
+        `[Slot ${slot.slotIndex + 1}] No response from ${target.host}:${target.port}`
+      );
+      setControllerState(
+        {
+          status: 'ERROR',
+          message: `Handshake timed out connecting to ${target.host}:${target.port}`,
+        },
+        slot.slotIndex
+      );
       socket.destroy();
     }
   });
@@ -1425,8 +1524,8 @@ function connectToRemotePeer(target: {
     try {
       packets = decoder.push(chunk);
     } catch (err) {
-      if (controllerTlsSocket === socket) {
-        setControllerState({ status: 'ERROR', message: String(err) });
+      if (slot.socket === socket) {
+        setControllerState({ status: 'ERROR', message: String(err) }, slot.slotIndex);
       }
       socket.destroy();
       return;
@@ -1434,37 +1533,50 @@ function connectToRemotePeer(target: {
 
     for (const pkt of packets) {
       if (pkt.kind === 'video') {
-        broadcastWs('remote:video', {
+        const videoPayload = {
+          slotIndex: slot.slotIndex,
+          peerId: remotePeerId,
           width: pkt.width,
           height: pkt.height,
           rotation: pkt.rotation,
           bytes: pkt.data.length,
           base64: pkt.data.toString('base64'),
-        });
+        };
+        broadcastWs('remote:slot_video', videoPayload);
+        if (slot.slotIndex === activeSlotIndex) {
+          broadcastWs('remote:video', videoPayload);
+        }
         continue;
       }
 
       if (pkt.kind === 'audio') {
-        broadcastWs('remote:audio_frame', {
-          sampleRateHz: pkt.sampleRateHz,
-          channels: pkt.channels,
-          pcmBase64: pkt.data.toString('base64'),
-        });
+        if (slot.slotIndex === activeSlotIndex) {
+          broadcastWs('remote:audio_frame', {
+            sampleRateHz: pkt.sampleRateHz,
+            channels: pkt.channels,
+            pcmBase64: pkt.data.toString('base64'),
+          });
+        }
         continue;
       }
 
       if (pkt.kind !== 'control') continue;
       const msg = pkt.message;
       const msgType = String(msg.type || '');
-      addProtocolLog('IN', 'TLS_WIRE', msgType, JSON.stringify(msg).slice(0, 140));
+      addProtocolLog(
+        'IN',
+        'TLS_WIRE',
+        msgType,
+        `[S${slot.slotIndex + 1}] ${JSON.stringify(msg).slice(0, 128)}`
+      );
 
       if (msgType === 'hello') {
         remotePeerId = String(msg.peerId || remotePeerId);
         if (remotePeerId === identity.peerId) {
           addProtocolLog('IN', 'TLS_WIRE', 'self_loop_abort', 'Ignored loopback connection to own local Host');
-          controllerTlsSocket = null;
-          controllerTargetPeer = null;
-          setControllerState({ status: 'IDLE' });
+          slot.socket = null;
+          slot.targetPeer = null;
+          setControllerState({ status: 'IDLE' }, slot.slotIndex);
           socket.destroy();
           return;
         }
@@ -1474,18 +1586,16 @@ function connectToRemotePeer(target: {
         const hostNonce = String(msg.nonce || '');
         const sig = signNonceWithIdentity(identity.keyPem, hostNonce);
 
-        lastPairingTarget = {
+        slot.lastPairingTarget = {
           peerId: remotePeerId,
           deviceName: remotePeerName,
           platform: remotePlatform,
           host: target.host,
           port: target.port,
           fingerprint: remoteFingerprint,
-          durationKey: controllerTargetPeer?.durationKey || target.durationKey,
+          durationKey: slot.targetPeer?.durationKey || target.durationKey,
         };
 
-        // Always send auth_proof immediately (matching Wifi_link WiFiLinkClient.kt)
-        // so Host auto-trust / same-LAN auto-accept completes without stalling for PIN.
         if (!socket.destroyed) {
           socket.write(
             encodeControlPacket({
@@ -1499,42 +1609,53 @@ function connectToRemotePeer(target: {
             'OUT',
             'TLS_WIRE',
             'auth_proof',
-            target.pin ? `Sending ECDSA proof + 6-digit PIN to ${remotePeerName}` : `Sending ECDSA zero-PIN proof to ${remotePeerName}`
+            target.pin
+              ? `[S${slot.slotIndex + 1}] Sending ECDSA proof + 6-digit PIN to ${remotePeerName}`
+              : `[S${slot.slotIndex + 1}] Sending ECDSA zero-PIN proof to ${remotePeerName}`
           );
         }
       } else if (msgType === 'auth_result') {
         socket.setTimeout(0);
         if (msg.awaitingUserApproval) {
-          setControllerState({
-            status: 'AWAITING_APPROVAL',
-            peerName: remotePeerName,
-            fingerprint: remoteFingerprint,
-          });
+          setControllerState(
+            {
+              status: 'AWAITING_APPROVAL',
+              peerName: remotePeerName,
+              fingerprint: remoteFingerprint,
+            },
+            slot.slotIndex
+          );
           continue;
         }
         if (!msg.accepted) {
           const reason = String(msg.reason || 'Authentication rejected by remote host');
           if (!target.pin) {
-            setControllerState({
-              status: 'PAIRING_REQUIRED',
-              peerId: remotePeerId,
-              peerName: remotePeerName,
-              host: target.host,
-              port: target.port,
-              fingerprint: remoteFingerprint,
-              platform: remotePlatform,
-            });
+            setControllerState(
+              {
+                status: 'PAIRING_REQUIRED',
+                peerId: remotePeerId,
+                peerName: remotePeerName,
+                host: target.host,
+                port: target.port,
+                fingerprint: remoteFingerprint,
+                platform: remotePlatform,
+              },
+              slot.slotIndex
+            );
           } else {
-            setControllerState({
-              status: 'ERROR',
-              message: reason,
-            });
+            setControllerState(
+              {
+                status: 'ERROR',
+                message: reason,
+              },
+              slot.slotIndex
+            );
           }
           socket.destroy();
           return;
         }
 
-        controllerSessionStartedAtMs = Date.now();
+        slot.sessionStartedAtMs = Date.now();
         saveTrustedPeer({
           peerId: remotePeerId,
           deviceName: remotePeerName,
@@ -1542,7 +1663,7 @@ function connectToRemotePeer(target: {
           fingerprint: remoteFingerprint,
           host: target.host,
           port: target.port,
-          durationKey: controllerTargetPeer?.durationKey || store.state.preferences.defaultTrustDuration,
+          durationKey: slot.targetPeer?.durationKey || store.state.preferences.defaultTrustDuration,
         });
 
         socket.write(encodeControlPacket({ type: 'stream_control', requestKeyframe: true }));
@@ -1550,43 +1671,49 @@ function connectToRemotePeer(target: {
         socket.write(encodeControlPacket({ type: 'installed_apps_request' }));
         socket.write(encodeControlPacket({ type: 'ping', seq: Date.now(), sentAtMs: Date.now() }));
 
-        setControllerState({
-          status: 'CONNECTED',
-          metrics: {
-            peerId: remotePeerId,
-            peerName: remotePeerName,
-            peerPlatform: remotePlatform,
-            peerFingerprint: remoteFingerprint,
-            host: target.host,
-            port: target.port,
-            rttMs: 12,
-            fps: msg.hostScreenSharing ? 30 : 0,
-            bitrateKbps: msg.hostScreenSharing ? 4000 : 0,
-            streamWidth: 1280,
-            streamHeight: 720,
-            tlsProtocol: socket.getProtocol() || 'TLSv1.3',
-            isScreenReceiving: Boolean(msg.hostScreenSharing),
-            remoteInputReady: Boolean(msg.hostRemoteControlReady),
-            batteryPercent: typeof msg.batteryPercent === 'number' ? msg.batteryPercent : null,
-            activeAppName: null,
+        setControllerState(
+          {
+            status: 'CONNECTED',
+            metrics: {
+              peerId: remotePeerId,
+              peerName: remotePeerName,
+              peerPlatform: remotePlatform,
+              peerFingerprint: remoteFingerprint,
+              host: target.host,
+              port: target.port,
+              rttMs: 12,
+              fps: msg.hostScreenSharing ? 30 : 0,
+              bitrateKbps: msg.hostScreenSharing ? 4000 : 0,
+              streamWidth: 1280,
+              streamHeight: 720,
+              tlsProtocol: socket.getProtocol() || 'TLSv1.3',
+              isScreenReceiving: Boolean(msg.hostScreenSharing),
+              remoteInputReady: Boolean(msg.hostRemoteControlReady),
+              batteryPercent: typeof msg.batteryPercent === 'number' ? msg.batteryPercent : null,
+              activeAppName: null,
+            },
           },
-        });
-      } else if (msgType === 'stream_status' && controllerState.status === 'CONNECTED') {
-        setControllerState({
-          status: 'CONNECTED',
-          metrics: {
-            ...controllerState.metrics,
-            isScreenReceiving: Boolean(msg.active),
-            streamWidth:
-              typeof msg.width === 'number' && msg.width > 0
-                ? msg.width
-                : controllerState.metrics.streamWidth,
-            streamHeight:
-              typeof msg.height === 'number' && msg.height > 0
-                ? msg.height
-                : controllerState.metrics.streamHeight,
+          slot.slotIndex
+        );
+      } else if (msgType === 'stream_status' && slot.state.status === 'CONNECTED') {
+        setControllerState(
+          {
+            status: 'CONNECTED',
+            metrics: {
+              ...slot.state.metrics,
+              isScreenReceiving: Boolean(msg.active),
+              streamWidth:
+                typeof msg.width === 'number' && msg.width > 0
+                  ? msg.width
+                  : slot.state.metrics.streamWidth,
+              streamHeight:
+                typeof msg.height === 'number' && msg.height > 0
+                  ? msg.height
+                  : slot.state.metrics.streamHeight,
+            },
           },
-        });
+          slot.slotIndex
+        );
       } else if (msgType === 'file_list_response') {
         broadcastWs('remote:file_list', msg);
       } else if (msgType === 'file_preview_response') {
@@ -1612,31 +1739,39 @@ function connectToRemotePeer(target: {
         }
       } else if (msgType === 'installed_apps_response') {
         broadcastWs('remote:apps', msg.apps || []);
-      } else if (msgType === 'active_app_status' && controllerState.status === 'CONNECTED') {
-        setControllerState({
-          status: 'CONNECTED',
-          metrics: {
-            ...controllerState.metrics,
-            activeAppName: String(msg.appName || msg.packageName || ''),
+      } else if (msgType === 'active_app_status' && slot.state.status === 'CONNECTED') {
+        setControllerState(
+          {
+            status: 'CONNECTED',
+            metrics: {
+              ...slot.state.metrics,
+              activeAppName: String(msg.appName || msg.packageName || ''),
+            },
           },
-        });
+          slot.slotIndex
+        );
       } else if (msgType === 'audio_status') {
-        broadcastWs('remote:audio_status', msg);
-      } else if (msgType === 'pong' && controllerState.status === 'CONNECTED') {
+        if (slot.slotIndex === activeSlotIndex) {
+          broadcastWs('remote:audio_status', msg);
+        }
+      } else if (msgType === 'pong' && slot.state.status === 'CONNECTED') {
         const rtt = Math.max(1, Date.now() - Number(msg.echoedSentAtMs || Date.now()));
-        setControllerState({
-          status: 'CONNECTED',
-          metrics: {
-            ...controllerState.metrics,
-            rttMs: rtt,
-            isScreenReceiving: Boolean(msg.hostScreenSharing),
-            remoteInputReady: Boolean(msg.hostRemoteControlReady),
-            batteryPercent:
-              typeof msg.batteryPercent === 'number'
-                ? msg.batteryPercent
-                : controllerState.metrics.batteryPercent,
+        setControllerState(
+          {
+            status: 'CONNECTED',
+            metrics: {
+              ...slot.state.metrics,
+              rttMs: rtt,
+              isScreenReceiving: Boolean(msg.hostScreenSharing),
+              remoteInputReady: Boolean(msg.hostRemoteControlReady),
+              batteryPercent:
+                typeof msg.batteryPercent === 'number'
+                  ? msg.batteryPercent
+                  : slot.state.metrics.batteryPercent,
+            },
           },
-        });
+          slot.slotIndex
+        );
       } else if (msgType === 'disconnect') {
         const reason = String(msg.reason || 'Remote closed connection');
         if (msg.revoked) {
@@ -1646,51 +1781,57 @@ function connectToRemotePeer(target: {
             store.save();
             broadcastWs('trusted:updated', store.state.trustedPeers);
           }
-          controllerTlsSocket = null;
-          setControllerState({ status: 'ERROR', message: reason });
+          slot.socket = null;
+          setControllerState({ status: 'ERROR', message: reason }, slot.slotIndex);
           socket.destroy();
           return;
         }
-        disconnectController(reason);
+        disconnectController(reason, slot.slotIndex);
         return;
       }
     }
   });
 
   socket.on('error', (err) => {
-    addProtocolLog('IN', 'TLS_WIRE', 'socket_error', err.message);
-    if (pendingPinResolver) {
-      const resolvePin = pendingPinResolver;
-      pendingPinResolver = null;
+    addProtocolLog('IN', 'TLS_WIRE', 'socket_error', `[S${slot.slotIndex + 1}] ${err.message}`);
+    if (slot.pendingPinResolver) {
+      const resolvePin = slot.pendingPinResolver;
+      slot.pendingPinResolver = null;
       resolvePin(null);
     }
-    if (controllerTlsSocket === socket) {
-      setControllerState({
-        status: 'ERROR',
-        message: `Unable to reach ${target.host}:${target.port} (${err.message})`,
-      });
+    if (slot.socket === socket) {
+      setControllerState(
+        {
+          status: 'ERROR',
+          message: `Unable to reach ${target.host}:${target.port} (${err.message})`,
+        },
+        slot.slotIndex
+      );
     }
   });
 
   socket.on('close', () => {
     clearInterval(heartbeatTimer);
-    if (pendingPinResolver) {
-      const resolvePin = pendingPinResolver;
-      pendingPinResolver = null;
+    if (slot.pendingPinResolver) {
+      const resolvePin = slot.pendingPinResolver;
+      slot.pendingPinResolver = null;
       resolvePin(null);
     }
-    if (controllerTlsSocket === socket) {
-      controllerTlsSocket = null;
-      if (controllerState.status === 'CONNECTED') {
-        disconnectController('Remote closed connection');
+    if (slot.socket === socket) {
+      slot.socket = null;
+      if (slot.state.status === 'CONNECTED') {
+        disconnectController('Remote closed connection', slot.slotIndex);
       } else if (
-        controllerState.status === 'CONNECTING' ||
-        controllerState.status === 'AWAITING_APPROVAL'
+        slot.state.status === 'CONNECTING' ||
+        slot.state.status === 'AWAITING_APPROVAL'
       ) {
-        setControllerState({
-          status: 'ERROR',
-          message: `Connection closed by ${target.host}:${target.port}`,
-        });
+        setControllerState(
+          {
+            status: 'ERROR',
+            message: `Connection closed by ${target.host}:${target.port}`,
+          },
+          slot.slotIndex
+        );
       }
     }
   });
@@ -1846,6 +1987,7 @@ async function startServer() {
       screenTimePolicy: store.state.screenTimePolicy,
       hostState: getHostStateSnapshot(),
       controllerState,
+      controllerSlots: getSlotsStateSnapshot(),
       discoveredPeers: getDiscoveredPeersList(),
       desktopApps: DESKTOP_APPS,
       recordings: listRecordings(),
@@ -1945,7 +2087,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', (_req, res) => {
-    disconnectController('Signed out');
+    disconnectController('Signed out', 'all');
     stopHostTlsServer('Signed out');
     store.state.activeSession = null;
     store.save();
@@ -2121,8 +2263,10 @@ async function startServer() {
         // ignore
       }
     }
-    if (controllerTargetPeer?.peerId === req.params.peerId) {
-      disconnectController('Trust revoked');
+    for (const slot of controllerSlots) {
+      if (slot.targetPeer?.peerId === req.params.peerId) {
+        disconnectController('Trust revoked', slot.slotIndex);
+      }
     }
     res.json(store.state.trustedPeers);
   });
@@ -2147,8 +2291,9 @@ async function startServer() {
       blockedPackages: Array.isArray(policy.blockedPackages) ? policy.blockedPackages : [],
     };
     store.save();
-    if (controllerTlsSocket) {
-      controllerTlsSocket.write(
+    const activeSlot = getSlotOrFirstConnected(req.body?.slotIndex);
+    if (activeSlot.socket) {
+      activeSlot.socket.write(
         encodeControlPacket({ type: 'screen_time_policy', ...store.state.screenTimePolicy })
       );
     }
@@ -2406,8 +2551,16 @@ async function startServer() {
     res.json(getHostStateSnapshot());
   });
 
-  // --- Remote Controller Mode Control ---
+  // --- Remote Controller Mode Control (4 Simultaneous Device Slots 0..3) ---
+  app.post('/api/remote/active-slot', (req, res) => {
+    activeSlotIndex = clampSlotIndex(req.body?.slotIndex, activeSlotIndex);
+    controllerState = controllerSlots[activeSlotIndex].state;
+    broadcastWs('remote:state', controllerState);
+    res.json({ activeSlotIndex, controllerState, controllerSlots: getSlotsStateSnapshot() });
+  });
+
   app.post('/api/remote/connect', (req, res) => {
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
     const qrUri = typeof req.body?.qrUri === 'string' ? req.body.qrUri : null;
     const durationKey =
       (req.body?.durationKey as TrustDurationKey) || store.state.preferences.defaultTrustDuration;
@@ -2418,8 +2571,8 @@ async function startServer() {
         res.status(400).json({ error: 'Unrecognized wifilink://pair?... QR URI.' });
         return;
       }
-      connectToRemotePeer({ ...parsed, durationKey });
-      res.json(controllerState);
+      connectToRemotePeer({ ...parsed, durationKey }, slotIdx);
+      res.json(controllerSlots[slotIdx].state);
       return;
     }
 
@@ -2436,11 +2589,16 @@ async function startServer() {
       return;
     }
 
-    connectToRemotePeer({ peerId, deviceName, platform, host, port, fingerprint, pin, durationKey });
-    res.json(controllerState);
+    connectToRemotePeer(
+      { peerId, deviceName, platform, host, port, fingerprint, pin, durationKey },
+      slotIdx
+    );
+    res.json(controllerSlots[slotIdx].state);
   });
 
   app.post('/api/remote/submit-pin', (req, res) => {
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
+    const slot = controllerSlots[slotIdx];
     const pin = String(req.body?.pin || '').trim();
     const duration =
       (req.body?.durationKey as TrustDurationKey) || store.state.preferences.defaultTrustDuration;
@@ -2448,25 +2606,31 @@ async function startServer() {
       res.status(400).json({ error: '6-digit numeric PIN required.' });
       return;
     }
-    if (pendingPinResolver) {
-      pendingPinResolver({ pin, duration });
-      pendingPinResolver = null;
+    if (slot.pendingPinResolver) {
+      slot.pendingPinResolver({ pin, duration });
+      slot.pendingPinResolver = null;
       res.json({ ok: true });
       return;
     }
-    if (lastPairingTarget) {
-      connectToRemotePeer({
-        ...lastPairingTarget,
-        pin,
-        durationKey: duration,
-      });
+    if (slot.lastPairingTarget) {
+      connectToRemotePeer(
+        {
+          ...slot.lastPairingTarget,
+          pin,
+          durationKey: duration,
+        },
+        slotIdx
+      );
       res.json({ ok: true });
       return;
     }
-    res.status(400).json({ error: 'No pending pairing target. Select a peer to connect first.' });
+    res.status(400).json({ error: 'No pending pairing target on this screen slot.' });
   });
 
-  app.post('/api/remote/auto-connect', async (_req, res) => {
+  app.post('/api/remote/auto-connect', async (req, res) => {
+    const connectAll = Boolean(req.body?.connectAll);
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
+
     lanDiscovery.broadcastProbeAndBeacon();
     await new Promise((r) => setTimeout(r, 420));
     let peers = getDiscoveredPeersList();
@@ -2474,32 +2638,98 @@ async function startServer() {
       await lanDiscovery.sweepSubnetTlsPeers();
       peers = getDiscoveredPeersList();
     }
-    if (controllerState.status === 'CONNECTED') {
+
+    if (connectAll) {
+      const candidatePool = peers.filter(
+        (p) =>
+          p.peerId !== identity.peerId &&
+          p.trustStatus !== 'REVOKED' &&
+          !isPeerActiveInAnySlot(p.peerId, p.host, p.port)
+      );
+      let connectedCount = 0;
+      for (let i = 0; i < MAX_REMOTE_SLOTS; i += 1) {
+        const slot = controllerSlots[i];
+        if (slot.state.status === 'CONNECTED' || slot.state.status === 'CONNECTING') {
+          continue;
+        }
+        const peer = candidatePool.shift();
+        if (!peer) break;
+        autoConnectAttemptTimestamps.set(peer.peerId, Date.now());
+        connectToRemotePeer(
+          {
+            peerId: peer.peerId,
+            deviceName: peer.deviceName,
+            platform: peer.platform,
+            host: peer.host,
+            port: peer.port,
+            fingerprint: peer.fingerprint,
+            durationKey: store.state.preferences.defaultTrustDuration,
+          },
+          i
+        );
+        connectedCount += 1;
+      }
+
+      if (connectedCount === 0 && controllerSlots.every((s) => s.state.status !== 'CONNECTED')) {
+        res.json({
+          ok: false,
+          matchedPeer: null,
+          controllerState,
+          controllerSlots: getSlotsStateSnapshot(),
+          peers,
+          message: 'No available Wi-Fi, Hotspot, mDNS, or TLS 49152 peers found for the 4 screen slots.',
+        });
+        return;
+      }
+
       res.json({
         ok: true,
-        alreadyConnected: true,
+        matchedPeer: peers[0] || null,
+        connectedCount,
         controllerState,
+        controllerSlots: getSlotsStateSnapshot(),
         peers,
       });
       return;
     }
+
+    const slot = controllerSlots[slotIdx];
+    if (slot.state.status === 'CONNECTED') {
+      res.json({
+        ok: true,
+        alreadyConnected: true,
+        controllerState: slot.state,
+        controllerSlots: getSlotsStateSnapshot(),
+        peers,
+      });
+      return;
+    }
+
     let candidate =
       peers.find(
         (p) =>
           p.peerId !== identity.peerId &&
-          p.trustStatus === 'TRUSTED_ACTIVE'
+          p.trustStatus === 'TRUSTED_ACTIVE' &&
+          !isPeerActiveInAnySlot(p.peerId, p.host, p.port)
       ) ||
       peers.find(
         (p) =>
           p.peerId !== identity.peerId &&
           p.trustStatus !== 'REVOKED' &&
+          !isPeerActiveInAnySlot(p.peerId, p.host, p.port) &&
           (isSameSubnetIpv4(p.host) || p.discoverySource === 'WS_BRIDGE')
       ) ||
-      peers.find((p) => p.peerId !== identity.peerId && p.trustStatus !== 'REVOKED');
+      peers.find(
+        (p) =>
+          p.peerId !== identity.peerId &&
+          p.trustStatus !== 'REVOKED' &&
+          !isPeerActiveInAnySlot(p.peerId, p.host, p.port)
+      );
 
     if (!candidate) {
-      candidate = (await probeSavedTrustedPeersForAutoConnect()) ?? undefined;
-      if (candidate) {
+      const saved = await probeSavedTrustedPeersForAutoConnect();
+      if (saved && !isPeerActiveInAnySlot(saved.peerId, saved.host, saved.port)) {
+        candidate = saved;
         peers = [...peers, candidate];
       }
     }
@@ -2508,7 +2738,8 @@ async function startServer() {
       res.json({
         ok: false,
         matchedPeer: null,
-        controllerState,
+        controllerState: slot.state,
+        controllerSlots: getSlotsStateSnapshot(),
         peers,
         message: 'No active Wi-Fi, Hotspot, mDNS, or TLS 49152 peers responded on the network yet.',
       });
@@ -2516,73 +2747,91 @@ async function startServer() {
     }
 
     autoConnectAttemptTimestamps.set(candidate.peerId, Date.now());
-    connectToRemotePeer({
-      peerId: candidate.peerId,
-      deviceName: candidate.deviceName,
-      platform: candidate.platform,
-      host: candidate.host,
-      port: candidate.port,
-      fingerprint: candidate.fingerprint,
-      durationKey: store.state.preferences.defaultTrustDuration,
-    });
+    connectToRemotePeer(
+      {
+        peerId: candidate.peerId,
+        deviceName: candidate.deviceName,
+        platform: candidate.platform,
+        host: candidate.host,
+        port: candidate.port,
+        fingerprint: candidate.fingerprint,
+        durationKey: store.state.preferences.defaultTrustDuration,
+      },
+      slotIdx
+    );
     res.json({
       ok: true,
       matchedPeer: candidate,
-      controllerState,
+      controllerState: slot.state,
+      controllerSlots: getSlotsStateSnapshot(),
       peers,
     });
   });
 
-  app.post('/api/remote/disconnect', (_req, res) => {
-    disconnectController('User disconnected');
-    res.json(controllerState);
+  app.post('/api/remote/disconnect', (req, res) => {
+    if (req.body?.all) {
+      disconnectController('User disconnected all screens', 'all');
+      res.json({ ok: true, controllerSlots: getSlotsStateSnapshot() });
+      return;
+    }
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
+    disconnectController('User disconnected', slotIdx);
+    res.json(controllerSlots[slotIdx].state);
   });
 
   app.post('/api/remote/input', (req, res) => {
-    const msg = req.body as Record<string, unknown>;
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const slotIdx = clampSlotIndex(rawBody.slotIndex);
+    const slot = controllerSlots[slotIdx];
+    const msg = { ...rawBody };
+    delete msg.slotIndex;
+
     if (!msg || typeof msg.type !== 'string') {
       res.status(400).json({ error: 'Control message type required' });
       return;
     }
-    if (controllerTlsSocket) {
-      controllerTlsSocket.write(encodeControlPacket(msg));
-      addProtocolLog('OUT', 'TLS_WIRE', msg.type, JSON.stringify(msg).slice(0, 140));
-    } else if (controllerTargetPeer) {
-      const mobile = wsMobilePeers.get(controllerTargetPeer.peerId);
+    if (slot.socket) {
+      slot.socket.write(encodeControlPacket(msg));
+      addProtocolLog('OUT', 'TLS_WIRE', msg.type, `[S${slotIdx + 1}] ${JSON.stringify(msg).slice(0, 128)}`);
+    } else if (slot.targetPeer) {
+      const mobile = wsMobilePeers.get(slot.targetPeer.peerId);
       if (mobile && mobile.ws.readyState === WebSocket.OPEN) {
         mobile.ws.send(JSON.stringify({ type: 'remote:control', payload: msg }));
-        addProtocolLog('OUT', 'WS_RELAY', msg.type, JSON.stringify(msg).slice(0, 140));
+        addProtocolLog('OUT', 'WS_RELAY', msg.type, `[S${slotIdx + 1}] ${JSON.stringify(msg).slice(0, 128)}`);
       }
     }
     res.json({ ok: true });
   });
 
   app.post('/api/remote/system-action', (req, res) => {
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
+    const slot = controllerSlots[slotIdx];
     const action = req.body?.action as SystemActionType;
     const msg = { type: 'input_system', action };
-    if (controllerTlsSocket) {
-      controllerTlsSocket.write(encodeControlPacket(msg));
-    } else if (controllerTargetPeer) {
-      const mobile = wsMobilePeers.get(controllerTargetPeer.peerId);
+    if (slot.socket) {
+      slot.socket.write(encodeControlPacket(msg));
+    } else if (slot.targetPeer) {
+      const mobile = wsMobilePeers.get(slot.targetPeer.peerId);
       if (mobile && mobile.ws.readyState === WebSocket.OPEN) {
         mobile.ws.send(JSON.stringify({ type: 'remote:control', payload: msg }));
       }
     }
-    addProtocolLog('OUT', controllerTlsSocket ? 'TLS_WIRE' : 'WS_RELAY', 'input_system', action);
+    addProtocolLog('OUT', slot.socket ? 'TLS_WIRE' : 'WS_RELAY', 'input_system', `[S${slotIdx + 1}] ${action}`);
     res.json({ ok: true });
   });
 
   // --- Remote Peer File Relay & Audio Controls ---
   app.get('/api/remote/files/list', (req, res) => {
     const rel = String(req.query.path || '');
-    if (controllerTlsSocket) {
-      controllerTlsSocket.write(encodeControlPacket({ type: 'file_list_request', relativePath: rel }));
+    const slot = getSlotOrFirstConnected(req.query.slotIndex);
+    if (slot.socket) {
+      slot.socket.write(encodeControlPacket({ type: 'file_list_request', relativePath: rel }));
       addProtocolLog('OUT', 'TLS_WIRE', 'file_list_request', rel || '/');
       res.json({ ok: true });
       return;
     }
-    if (controllerTargetPeer) {
-      const mobile = wsMobilePeers.get(controllerTargetPeer.peerId);
+    if (slot.targetPeer) {
+      const mobile = wsMobilePeers.get(slot.targetPeer.peerId);
       if (mobile && mobile.ws.readyState === WebSocket.OPEN) {
         mobile.ws.send(JSON.stringify({ type: 'remote:control', payload: { type: 'file_list_request', relativePath: rel } }));
         addProtocolLog('OUT', 'WS_RELAY', 'file_list_request', rel || '/');
@@ -2597,8 +2846,9 @@ async function startServer() {
     const action = String(req.body?.action || 'PREVIEW_TEXT');
     const relativePath = String(req.body?.relativePath || '');
     const argument = typeof req.body?.argument === 'string' ? req.body.argument : null;
-    if (controllerTlsSocket) {
-      controllerTlsSocket.write(
+    const slot = getSlotOrFirstConnected(req.body?.slotIndex);
+    if (slot.socket) {
+      slot.socket.write(
         encodeControlPacket({ type: 'file_action_request', action, relativePath, argument })
       );
       addProtocolLog('OUT', 'TLS_WIRE', 'file_action_request', `${action} ${relativePath}`);
@@ -2611,15 +2861,16 @@ async function startServer() {
   app.post('/api/remote/files/folder', (req, res) => {
     const parentRel = String(req.body?.relativePath || '');
     const folderName = String(req.body?.name || '').trim();
+    const slot = getSlotOrFirstConnected(req.body?.slotIndex);
     if (!folderName) {
       res.status(400).json({ error: 'Folder name required.' });
       return;
     }
-    if (!controllerTlsSocket) {
+    if (!slot.socket) {
       res.status(400).json({ error: 'Connect to a TLS remote peer first.' });
       return;
     }
-    controllerTlsSocket.write(
+    slot.socket.write(
       encodeControlPacket({
         type: 'file_action_request',
         action: 'CREATE_FOLDER',
@@ -2634,15 +2885,16 @@ async function startServer() {
   app.post('/api/remote/files/rename', (req, res) => {
     const relativePath = String(req.body?.relativePath || '');
     const newName = String(req.body?.newName || '').trim();
+    const slot = getSlotOrFirstConnected(req.body?.slotIndex);
     if (!relativePath || !newName) {
       res.status(400).json({ error: 'Target path and new name required.' });
       return;
     }
-    if (!controllerTlsSocket) {
+    if (!slot.socket) {
       res.status(400).json({ error: 'Connect to a TLS remote peer first.' });
       return;
     }
-    controllerTlsSocket.write(
+    slot.socket.write(
       encodeControlPacket({
         type: 'file_action_request',
         action: 'RENAME',
@@ -2656,15 +2908,16 @@ async function startServer() {
 
   app.post('/api/remote/files/download', (req, res) => {
     const relativePath = String(req.body?.relativePath || '');
+    const slot = getSlotOrFirstConnected(req.body?.slotIndex);
     if (!relativePath) {
       res.status(400).json({ error: 'Remote relativePath required.' });
       return;
     }
-    if (!controllerTlsSocket) {
+    if (!slot.socket) {
       res.status(400).json({ error: 'Connect to a TLS remote peer first.' });
       return;
     }
-    controllerTlsSocket.write(
+    slot.socket.write(
       encodeControlPacket({ type: 'file_download_request', relativePath })
     );
     addProtocolLog('OUT', 'TLS_WIRE', 'file_download_request', relativePath);
@@ -2675,19 +2928,20 @@ async function startServer() {
     try {
       const relativePath = String(req.body?.relativePath || '');
       const destDir = String(req.body?.destinationDirPath || '');
+      const slot = getSlotOrFirstConnected(req.body?.slotIndex);
       const fullPath = resolveSafeSharedPath(relativePath);
       if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         res.status(404).json({ error: 'Local file not found' });
         return;
       }
-      if (!controllerTlsSocket) {
+      if (!slot.socket) {
         res.status(400).json({ error: 'Connect to a remote TLS peer first.' });
         return;
       }
       const transferId = crypto.randomUUID();
       const fileName = path.basename(fullPath);
       const bytes = fs.readFileSync(fullPath);
-      controllerTlsSocket.write(
+      slot.socket.write(
         encodeControlPacket({
           type: 'file_transfer_start',
           transferId,
@@ -2700,7 +2954,7 @@ async function startServer() {
       const chunkSize = 48 * 1024;
       let chunkIndex = 0;
       for (let off = 0; off < bytes.length; off += chunkSize) {
-        controllerTlsSocket.write(
+        slot.socket.write(
           encodeControlPacket({
             type: 'file_transfer_chunk',
             transferId,
@@ -2710,7 +2964,7 @@ async function startServer() {
         );
         chunkIndex += 1;
       }
-      controllerTlsSocket.write(
+      slot.socket.write(
         encodeControlPacket({
           type: 'file_transfer_complete',
           transferId,
@@ -2727,12 +2981,13 @@ async function startServer() {
   app.post('/api/remote/audio-control', (req, res) => {
     const enabled = Boolean(req.body?.enabled);
     const source = (String(req.body?.source || 'DEVICE_PLAYBACK') as AudioSourceMode);
-    if (!controllerTlsSocket) {
+    const slot = getSlotOrFirstConnected(req.body?.slotIndex);
+    if (!slot.socket) {
       res.status(400).json({ error: 'Connect to a remote TLS peer first.' });
       return;
     }
-    controllerTlsSocket.write(encodeControlPacket({ type: 'audio_control', enabled, source }));
-    addProtocolLog('OUT', 'TLS_WIRE', 'audio_control', `${enabled ? 'START' : 'STOP'} ${source}`);
+    slot.socket.write(encodeControlPacket({ type: 'audio_control', enabled, source }));
+    addProtocolLog('OUT', 'TLS_WIRE', 'audio_control', `[S${slot.slotIndex + 1}] ${enabled ? 'START' : 'STOP'} ${source}`);
     res.json({ ok: true });
   });
 
@@ -3092,7 +3347,7 @@ async function startServer() {
       if (peers.length > 0) {
         broadcastWs('peers:updated', peers);
         maybeAutoConnectTrustedLanPeer(peers);
-      } else if (controllerState.status === 'IDLE') {
+      } else if (controllerSlots[0].state.status === 'IDLE') {
         const savedPeer = await probeSavedTrustedPeersForAutoConnect();
         if (savedPeer) {
           maybeAutoConnectTrustedLanPeer([savedPeer]);
@@ -3102,7 +3357,8 @@ async function startServer() {
 
     setInterval(async () => {
       if (!store.state.preferences.autoReconnectTrusted) return;
-      if (controllerState.status === 'CONNECTED' || controllerState.status === 'CONNECTING' || controllerState.status === 'PAIRING_REQUIRED' || controllerState.status === 'AWAITING_APPROVAL') {
+      const primaryStatus = controllerSlots[0].state.status;
+      if (primaryStatus === 'CONNECTED' || primaryStatus === 'CONNECTING' || primaryStatus === 'PAIRING_REQUIRED' || primaryStatus === 'AWAITING_APPROVAL') {
         return;
       }
       const peers = getDiscoveredPeersList();

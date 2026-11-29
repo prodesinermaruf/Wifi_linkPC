@@ -200,6 +200,11 @@ export type RemoteConnectionState =
     }
   | { status: 'ERROR'; message: string };
 
+export interface RemoteSlotSnapshot {
+  slotIndex: number;
+  state: RemoteConnectionState;
+}
+
 export interface IncomingPairingRequest {
   peerId: string;
   peerName: string;

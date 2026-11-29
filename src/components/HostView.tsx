@@ -1,8 +1,10 @@
 import {
+  Cast,
   Check,
   Copy,
   MonitorUp,
   Power,
+  QrCode,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -12,6 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { HostStateSnapshot } from '../hooks/useWiFiLinkApp';
 import type { DesktopIdentityInfo, TrustDurationKey } from '../types';
 import { formatClockTime } from '../utils/format';
+import { PageHeaderBanner, PageStatusBanner } from './PageBannerFooter';
 import { QrCodeBox } from './QrCodeBox';
 
 interface HostViewProps {
@@ -128,173 +131,231 @@ export function HostView({
   };
 
   return (
-    <div className="slide-enter space-y-6">
+    <div className="slide-enter flex-1 h-full min-h-0 flex flex-col gap-3 overflow-hidden">
+      <PageHeaderBanner
+        icon={Cast}
+        title="Host Mode"
+        subtitle="Broadcast TLS 49152 listener & UDP 47899 beacons so mobile and desktop controllers can auto-pair"
+        connectedPeerName={hostState.activeClient?.deviceName || null}
+        connectedPeerPlatform={hostState.activeClient?.platform || null}
+        hostDiscoverable={hostState.discoverable}
+        onDeviceCardClick={() => onToggleDiscoverable(!hostState.discoverable)}
+      />
+
+      {/* Top Action Toolbar */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onToggleDiscoverable(!hostState.discoverable)}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
+              hostState.discoverable
+                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                : 'wl-btn-primary'
+            }`}
+          >
+            <Power className="w-3.5 h-3.5" />
+            {hostState.discoverable ? 'Host Active · Stop' : 'Start Host Mode'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleAutoHost(!autoHostOnLan)}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
+              autoHostOnLan ? 'wl-btn-contrast' : 'wl-btn-secondary'
+            }`}
+          >
+            {autoHostOnLan ? 'Auto-Host LAN: ON' : 'Auto-Host LAN: OFF'}
+          </button>
+
+          {hostState.discoverable && (
+            <button
+              type="button"
+              onClick={onRotatePin}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
+              Rotate PIN
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onEmergencyStop}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            Emergency Stop
+          </button>
+        </div>
+
+        <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+          {localIpv4}:{hostState.port || 49152} · UDP 47899
+        </span>
+      </div>
+
       {/* Incoming Pairing Request Approval Banner */}
       {hostState.incomingPairing && (
-        <section className="bg-amber-50 dark:bg-[#451A03]/40 border border-amber-300 dark:border-amber-700 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-              Incoming Pairing Request · {hostState.incomingPairing.peerName}
-            </h2>
-            <p className="text-xs text-amber-800 dark:text-amber-300 font-mono">
-              {hostState.incomingPairing.platform} · {hostState.incomingPairing.remoteAddress} · FP:{' '}
-              {hostState.incomingPairing.fingerprint.slice(0, 29)}…
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <select
-              value={selectedTrust}
-              onChange={(e) => setSelectedTrust(e.target.value as TrustDurationKey)}
-              className="px-3 py-1.5 text-xs rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
-            >
-              <option value="ONE_HOUR">Trust 1 Hour</option>
-              <option value="TWENTY_FOUR_HOURS">Trust 24 Hours</option>
-              <option value="SEVEN_DAYS">Trust 7 Days</option>
-              <option value="UNTIL_REVOKED">Until Revoked</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => onApprovePairing(selectedTrust)}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              onClick={onDenyPairing}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700"
-            >
-              Deny
-            </button>
+        <section className="wl-pane border-amber-400 dark:border-amber-600">
+          <div className="px-5 py-4 bg-amber-50/70 dark:bg-[#451A03]/30 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                Incoming Pairing Request · {hostState.incomingPairing.peerName}
+              </h2>
+              <p className="text-xs text-amber-800 dark:text-amber-300 font-mono">
+                {hostState.incomingPairing.platform} · {hostState.incomingPairing.remoteAddress} · FP:{' '}
+                {hostState.incomingPairing.fingerprint.slice(0, 29)}…
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <select
+                value={selectedTrust}
+                onChange={(e) => setSelectedTrust(e.target.value as TrustDurationKey)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#081224] text-slate-900 dark:text-white"
+              >
+                <option value="ONE_HOUR">Trust 1 Hour</option>
+                <option value="TWENTY_FOUR_HOURS">Trust 24 Hours</option>
+                <option value="SEVEN_DAYS">Trust 7 Days</option>
+                <option value="UNTIL_REVOKED">Until Revoked</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => onApprovePairing(selectedTrust)}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={onDenyPairing}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700"
+              >
+                Deny
+              </button>
+            </div>
           </div>
         </section>
       )}
 
-      {/* Main Host Control Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Left: Host Server Controls & Pairing QR */}
-        <section className="lg:col-span-7 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-[#22304A]">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                TLS WireProtocol Host Mode
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Accept encrypted APK & desktop links on TCP{' '}
-                <span className="font-mono">{hostState.port || 49152}</span> · UDP Beacon{' '}
-                <span className="font-mono">47899</span>.
-              </p>
+      {/* Dual-Pane Host Identity & Screen Sharing Split */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch overflow-hidden">
+        {/* Left Pane: Host Server Identity & Pairing QR */}
+        <section className="lg:col-span-7 wl-pane h-full min-h-0">
+          <div className="wl-pane-header">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-[#132647] text-blue-600 dark:text-[#38BDF8] flex items-center justify-center shrink-0">
+                <QrCode className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                  TLS WireProtocol Host Identity
+                </h2>
+                <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                  TCP {hostState.port || 49152} · ECDSA P-256
+                </p>
+              </div>
             </div>
-
-            <div className="flex items-center gap-2 shrink-0">
+            {hostState.discoverable && hostState.pairingQrUri && (
               <button
                 type="button"
-                onClick={() => onToggleAutoHost(!autoHostOnLan)}
-                className={`px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${
-                  autoHostOnLan
-                    ? 'border-blue-500/50 bg-blue-50 dark:bg-[#1B2A4A] text-blue-700 dark:text-[#60A5FA]'
-                    : 'border-slate-200 dark:border-[#22304A] text-slate-500'
-                }`}
+                onClick={handleCopyUri}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-contrast shrink-0"
               >
-                {autoHostOnLan ? 'Auto-Host LAN' : 'Manual Host'}
+                {copiedUri ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedUri ? 'Copied URI' : 'Copy QR URI'}
               </button>
-              <button
-                type="button"
-                onClick={() => onToggleDiscoverable(!hostState.discoverable)}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                  hostState.discoverable
-                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    : 'wl-btn-primary'
-                }`}
-              >
-                <Power className="w-3.5 h-3.5" />
-                {hostState.discoverable ? 'Host Active · Stop' : 'Start Host Mode'}
-              </button>
-            </div>
+            )}
           </div>
 
-          {hostState.discoverable && hostState.pairingQrUri ? (
-            <div className="flex flex-col sm:flex-row items-start gap-6">
-              <QrCodeBox value={hostState.pairingQrUri} size={164} />
+          <div className="p-4 flex-1 min-h-0 overflow-y-auto">
+            {hostState.discoverable && hostState.pairingQrUri ? (
+              <div className="flex flex-col sm:flex-row items-start gap-6">
+                <QrCodeBox value={hostState.pairingQrUri} size={164} />
 
-              <div className="flex-1 min-w-0 space-y-3.5">
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">6-Digit Pairing PIN</p>
-                  <div className="mt-1 flex items-center gap-3">
-                    <span className="font-mono text-3xl font-bold tracking-widest text-slate-900 dark:text-white tabular-nums">
-                      {hostState.pin}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={onRotatePin}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B2735]"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      Rotate PIN
-                    </button>
+                <div className="flex-1 min-w-0 space-y-3">
+                  <div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">6-Digit Pairing PIN</p>
+                    <div className="mt-1 flex items-center gap-3">
+                      <span className="font-mono text-3xl font-bold tracking-widest text-slate-900 dark:text-white tabular-nums">
+                        {hostState.pin}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onRotatePin}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-secondary"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Rotate
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div className="space-y-1 text-xs">
-                  <p className="text-slate-500 dark:text-slate-400">
-                    Endpoint: <span className="font-mono text-slate-900 dark:text-white">{localIpv4}:{hostState.port}</span>
-                  </p>
-                  <p className="text-slate-500 dark:text-slate-400 truncate">
-                    Device: <span className="font-medium text-slate-900 dark:text-white">{deviceName}</span>
-                  </p>
-                  <p className="text-slate-500 dark:text-slate-400 font-mono truncate">
-                    FP: {identity?.fingerprint.slice(0, 35)}…
-                  </p>
-                </div>
-
-                <div className="pt-1 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyUri}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
-                  >
-                    {copiedUri ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedUri ? 'Copied QR URI' : 'Copy wifilink://pair URI'}
-                  </button>
+                  <table className="w-full text-left border-collapse text-xs">
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#162742]">
+                      <tr>
+                        <td className="py-1.5 text-slate-500 dark:text-slate-400">Endpoint</td>
+                        <td className="py-1.5 font-mono text-right text-slate-900 dark:text-white tabular-nums">
+                          {localIpv4}:{hostState.port}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="py-1.5 text-slate-500 dark:text-slate-400">Device Name</td>
+                        <td className="py-1.5 font-medium text-right text-slate-900 dark:text-white truncate max-w-[180px]">
+                          {deviceName}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="py-1.5 text-slate-500 dark:text-slate-400">Fingerprint</td>
+                        <td className="py-1.5 font-mono text-right text-slate-600 dark:text-slate-300 truncate max-w-[180px]">
+                          {identity?.fingerprint.slice(0, 26)}…
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            </div>
-          ) : (
-            <div className="py-10 text-center space-y-2">
-              <p className="text-sm font-medium text-slate-900 dark:text-white">
-                Host Mode is currently offline
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Start Host Mode to bind the mutually-authenticated ECDSA P-256 TLS server on port 49152 and generate a scannable pairing QR URI for your Android APK.
-              </p>
-            </div>
-          )}
+            ) : (
+              <div className="py-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-900 dark:text-white">
+                  Host Mode is currently offline
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                  Click Start Host Mode above to bind the mutually-authenticated ECDSA P-256 TLS server on port 49152 and generate a scannable pairing QR URI.
+                </p>
+              </div>
+            )}
+          </div>
+
+          <div className="wl-pane-footer">
+            <span>{hostState.discoverable ? 'Listener Bound' : 'Listener Stopped'}</span>
+            <span>X.509 Mutual TLS</span>
+          </div>
         </section>
 
-        {/* Right: Screen Sharing & Active Client Telemetry */}
-        <section className="lg:col-span-5 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-6 flex flex-col justify-between gap-5">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Screen Sharing & Safety
-              </h3>
-              <ShieldCheck className="w-5 h-5 text-blue-600 dark:text-[#38BDF8]" />
-            </div>
-
-            <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304A] space-y-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Desktop Capture</span>
-                <span className="font-medium text-slate-900 dark:text-white">
-                  {hostState.sharingScreen ? 'Streaming Live' : 'Idle'}
-                </span>
+        {/* Right Pane: Screen Sharing & Active Client Telemetry */}
+        <section className="lg:col-span-5 wl-pane h-full min-h-0">
+          <div className="wl-pane-header">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-[#132647] text-blue-600 dark:text-[#38BDF8] flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-4 h-4" />
               </div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                Screen Sharing &amp; Attached Client
+              </h3>
+            </div>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+              {hostState.sharingScreen ? 'Streaming' : 'Idle'}
+            </span>
+          </div>
 
+          <div className="p-4 flex-1 min-h-0 overflow-y-auto flex flex-col justify-between gap-3">
+            <div className="space-y-3">
               <div className="flex items-center gap-2">
                 {hostState.sharingScreen ? (
                   <button
                     type="button"
                     onClick={() => onSetScreenSharing(false)}
-                    className="flex-1 py-2 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-[#22304A] text-slate-800 dark:text-slate-200"
+                    className="flex-1 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-secondary"
                   >
                     Stop Screen Share
                   </button>
@@ -302,7 +363,7 @@ export function HostView({
                   <button
                     type="button"
                     onClick={handleStartScreenShare}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-contrast"
                   >
                     <MonitorUp className="w-3.5 h-3.5" />
                     Share Desktop Screen
@@ -312,52 +373,60 @@ export function HostView({
                 <button
                   type="button"
                   onClick={onEmergencyStop}
-                  className="inline-flex items-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
                 >
                   <ShieldAlert className="w-3.5 h-3.5" />
-                  Emergency Stop
+                  Stop All
                 </button>
               </div>
 
               {captureError && (
                 <p className="text-xs text-red-600 dark:text-red-400">{captureError}</p>
               )}
-            </div>
 
-            <div className="pt-2 border-t border-slate-100 dark:border-[#22304A] space-y-2">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Connected Controller
-              </p>
-              {hostState.activeClient ? (
-                <div className="flex items-center justify-between gap-3 py-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Smartphone className="w-4 h-4 text-emerald-500 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                        {hostState.activeClient.deviceName}
-                      </p>
-                      <p className="text-xs text-slate-500 font-mono">
-                        {hostState.activeClient.platform} · {hostState.activeClient.remoteAddress}
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-xs font-mono text-slate-400 tabular-nums">
-                    {formatClockTime(hostState.activeClient.connectedAtMs)}
-                  </span>
-                </div>
-              ) : (
-                <p className="text-xs text-slate-400 py-2">
-                  No remote controller currently attached.
+              <div className="pt-3 border-t border-slate-100 dark:border-[#162742] space-y-2">
+                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Connected Controller
                 </p>
-              )}
+                {hostState.activeClient ? (
+                  <div className="flex items-center justify-between gap-3 py-2.5 px-3 rounded-xl bg-slate-50 dark:bg-[#081224] border border-slate-200 dark:border-[#1D3254]">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Smartphone className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                          {hostState.activeClient.deviceName}
+                        </p>
+                        <p className="text-xs text-slate-500 font-mono">
+                          {hostState.activeClient.platform} · {hostState.activeClient.remoteAddress}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-xs font-mono text-slate-400 tabular-nums">
+                      {formatClockTime(hostState.activeClient.connectedAtMs)}
+                    </span>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 py-2">
+                    No remote controller currently attached.
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 
-          <p className="text-xs text-slate-400 dark:text-slate-500">
-            All Host sessions require explicit PIN verification or active trust certificate pinning.
-          </p>
+          <div className="wl-pane-footer">
+            <span>PIN / Cert Pinning Enforced</span>
+            <span>Port 49152</span>
+          </div>
         </section>
       </div>
+
+      <PageStatusBanner
+        headline="Ready to accept incoming Wi-Fi and LAN pairings."
+        description="Share your scannable QR URI or 6-digit PIN to pair an Android or desktop controller."
+        isConnected={Boolean(hostState.activeClient)}
+        isLanReady={hostState.discoverable}
+      />
     </div>
   );
 }

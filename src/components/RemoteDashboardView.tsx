@@ -1,20 +1,19 @@
 import {
   Activity,
-  AlertCircle,
   AppWindow,
   ArrowDown,
   ArrowLeftRight,
-  ArrowRight,
   ArrowUp,
   Check,
-  CheckCircle2,
+  ChevronDown,
   Clock,
-  Crown,
+  Copy,
   Download,
   ExternalLink,
   Eye,
   FileArchive,
   FileAudio,
+  FileCode2,
   FileImage,
   FilePlus2,
   FileText,
@@ -23,17 +22,15 @@ import {
   FolderPlus,
   Headphones,
   History,
-  Info,
   Laptop,
   LayoutGrid,
-  Link2,
   List,
   Mic,
   Monitor,
   MonitorSmartphone,
   Pencil,
+  PhoneOff,
   QrCode,
-  Radar,
   RefreshCw,
   Search,
   Send,
@@ -57,7 +54,6 @@ import type {
   DiscoveredPeer,
   FilePreviewData,
   InstalledAppSummary,
-  PeerProbeResult,
   ProtocolLogEntry,
   RemoteAudioState,
   RemoteConnectionState,
@@ -75,13 +71,16 @@ import {
   formatClockTime,
   formatRelativeFileTime,
 } from '../utils/format';
+import { PageHeaderBanner, PageStatusBanner } from './PageBannerFooter';
+import { QrCodeBox } from './QrCodeBox';
+import { ScreenControlSurface } from './ScreenControlSurface';
 
 export type RemoteSubTab = 'devices' | 'files' | 'audio' | 'controls' | 'trusted';
 
 interface RemoteDashboardViewProps {
   activeSubTab?: RemoteSubTab;
   onChangeSubTab?: (tab: RemoteSubTab) => void;
-  requestedModal?: 'qr' | 'manual' | null;
+  requestedModal?: 'qr' | null;
   onClearRequestedModal?: () => void;
   preferences: DesktopPreferences;
   discoveredPeers: DiscoveredPeer[];
@@ -89,8 +88,17 @@ interface RemoteDashboardViewProps {
   trustedPeers: TrustedPeerRecord[];
   connectionHistory: ConnectionHistoryRecord[];
   remoteState: RemoteConnectionState;
+  remoteSlots?: RemoteConnectionState[];
+  activeRemoteSlot?: number;
+  slotScreenFrames?: (string | null)[];
+  latestScreenFrame?: string | null;
   hostDiscoverable: boolean;
   hostPort: number | null;
+  hostPin?: string;
+  hostPairingQrUri?: string | null;
+  localIpv4?: string;
+  onToggleHostDiscoverable?: (discoverable: boolean) => Promise<void> | void;
+  onRotateHostPin?: () => Promise<void> | void;
   localFiles: RemoteFileEntry[];
   localPath: string;
   remoteFiles: RemoteFileEntry[];
@@ -103,7 +111,8 @@ interface RemoteDashboardViewProps {
   audioState: RemoteAudioState;
   protocolLogs: ProtocolLogEntry[];
   onRescanLan: () => void;
-  onAutoConnectLan?: () => Promise<void> | void;
+  onAutoConnectLan?: (options?: { slotIndex?: number; connectAll?: boolean }) => Promise<void> | void;
+  onSelectRemoteSlot?: (slotIndex: number) => void;
   onConnectManual: (params: {
     peerId?: string;
     deviceName?: string;
@@ -112,10 +121,16 @@ interface RemoteDashboardViewProps {
     port: number;
     pin?: string;
     durationKey: TrustDurationKey;
+    slotIndex?: number;
   }) => void;
-  onConnectQrUri: (uri: string, duration: TrustDurationKey) => Promise<{ ok: boolean; error?: string }>;
-  onSubmitPin: (pin: string, duration: TrustDurationKey) => void;
-  onDisconnect: () => void;
+  onConnectQrUri: (
+    uri: string,
+    duration: TrustDurationKey,
+    slotIndex?: number
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onSubmitPin: (pin: string, duration: TrustDurationKey, slotIndex?: number) => void;
+  onDisconnect: (slotIndex?: number) => void;
+  onDisconnectAll?: () => void;
   onOpenViewer: (viewOnly: boolean) => void;
   onOpenHostMode: () => void;
   onUpdatePeerDuration: (peerId: string, duration: TrustDurationKey) => void;
@@ -146,9 +161,8 @@ interface RemoteDashboardViewProps {
   onUploadRecording: (blob: Blob, filename: string) => Promise<void>;
   onDeleteRecording: (name: string) => void;
   onSaveScreenTime: (policy: ScreenTimePolicy) => void;
-  onSendControl: (payload: Record<string, unknown>) => void;
-  onSendSystemAction: (action: SystemActionType) => void;
-  onProbePeer: (host: string, port: number) => Promise<PeerProbeResult>;
+  onSendControl: (payload: Record<string, unknown>, slotIndex?: number) => void;
+  onSendSystemAction: (action: SystemActionType, slotIndex?: number) => void;
   onClearProtocolLogs: () => void;
 }
 
@@ -163,8 +177,17 @@ export function RemoteDashboardView({
   trustedPeers,
   connectionHistory,
   remoteState,
+  remoteSlots,
+  activeRemoteSlot = 0,
+  slotScreenFrames,
+  latestScreenFrame = null,
   hostDiscoverable,
   hostPort,
+  hostPin,
+  hostPairingQrUri,
+  localIpv4,
+  onToggleHostDiscoverable,
+  onRotateHostPin,
   localFiles,
   localPath,
   remoteFiles,
@@ -178,12 +201,13 @@ export function RemoteDashboardView({
   protocolLogs,
   onRescanLan,
   onAutoConnectLan,
+  onSelectRemoteSlot,
   onConnectManual,
   onConnectQrUri,
   onSubmitPin,
   onDisconnect,
+  onDisconnectAll,
   onOpenViewer,
-  onOpenHostMode,
   onUpdatePeerDuration,
   onRevokePeer,
   onDeleteTrustedPeer,
@@ -214,7 +238,6 @@ export function RemoteDashboardView({
   onSaveScreenTime,
   onSendControl,
   onSendSystemAction,
-  onProbePeer,
   onClearProtocolLogs,
 }: RemoteDashboardViewProps) {
   const [internalSubTab, setInternalSubTab] = useState<RemoteSubTab>('devices');
@@ -225,23 +248,22 @@ export function RemoteDashboardView({
   };
   void setSubTab;
 
+  const [screenLayout, setScreenLayout] = useState<'single' | 'quad'>('single');
+  const [modalTargetSlot, setModalTargetSlot] = useState<number>(activeRemoteSlot);
   const [fileSource, setFileSource] = useState<'local' | 'remote'>('local');
-  const [showManualModal, setShowManualModal] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
   const [showFullLogsModal, setShowFullLogsModal] = useState(false);
-  const [manualHost, setManualHost] = useState('192.168.1.');
-  const [manualPort, setManualPort] = useState('49152');
-  const [manualPin, setManualPin] = useState('');
-  const [probingManual, setProbingManual] = useState(false);
-  const [manualProbeResult, setManualProbeResult] = useState<PeerProbeResult | null>(null);
   const [qrUriInput, setQrUriInput] = useState('');
   const [qrError, setQrError] = useState<string | null>(null);
+  const [copiedQrUri, setCopiedQrUri] = useState(false);
   const [pinPromptInput, setPinPromptInput] = useState('');
   const [trustDuration, setTrustDuration] = useState<TrustDurationKey>(preferences.defaultTrustDuration);
 
-  // Logs filter & search
+  // Logs filter & pane search state
   const [logChannelFilter, setLogChannelFilter] = useState<'ALL' | 'TLS_WIRE' | 'WS_RELAY' | 'UDP_LAN'>('ALL');
   const [logSearchQuery, setLogSearchQuery] = useState('');
+  const [audioSearch, setAudioSearch] = useState('');
+  const [trustedSearch, setTrustedSearch] = useState('');
 
   // Dual-Pane File Manager state
   const [folderDraft, setFolderDraft] = useState('');
@@ -319,9 +341,6 @@ export function RemoteDashboardView({
     if (requestedModal === 'qr') {
       setShowQrModal(true);
       onClearRequestedModal?.();
-    } else if (requestedModal === 'manual') {
-      setShowManualModal(true);
-      onClearRequestedModal?.();
     }
   }, [requestedModal, onClearRequestedModal]);
 
@@ -339,7 +358,6 @@ export function RemoteDashboardView({
         if (remoteFilePreview) onDismissRemotePreview();
         if (filePreview) onDismissPreview();
       } else if (showNoteModal) setShowNoteModal(false);
-      else if (showManualModal) setShowManualModal(false);
       else if (showQrModal) setShowQrModal(false);
       else if (showFullLogsModal) setShowFullLogsModal(false);
     };
@@ -352,7 +370,6 @@ export function RemoteDashboardView({
     remoteFilePreview,
     renameTarget,
     showFullLogsModal,
-    showManualModal,
     showNoteModal,
     showQrModal,
   ]);
@@ -429,7 +446,9 @@ export function RemoteDashboardView({
 
   const handleBidirectionalTransfer = () => {
     if (!isRemoteConnected) {
-      setShowManualModal(true);
+      onAutoConnectLan?.({ slotIndex: activeRemoteSlot });
+      setTransferFeedback('Scanning same Wi-Fi / LAN to auto-connect remote device…');
+      window.setTimeout(() => setTransferFeedback(null), 2600);
       return;
     }
     if (selectedLocalPaths.length > 0) {
@@ -456,22 +475,10 @@ export function RemoteDashboardView({
     window.setTimeout(() => setTransferFeedback(null), 2600);
   };
 
-  const handleManualSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const portNum = Number(manualPort) || 49152;
-    onConnectManual({
-      host: manualHost.trim(),
-      port: portNum,
-      pin: manualPin.trim() || undefined,
-      durationKey: trustDuration,
-    });
-    setShowManualModal(false);
-  };
-
   const handleQrSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setQrError(null);
-    const res = await onConnectQrUri(qrUriInput.trim(), trustDuration);
+    const res = await onConnectQrUri(qrUriInput.trim(), trustDuration, modalTargetSlot);
     if (!res.ok) {
       setQrError(res.error || 'Invalid wifilink://pair URI.');
     } else {
@@ -568,420 +575,406 @@ export function RemoteDashboardView({
   };
 
   return (
-    <div className="slide-enter space-y-5">
+    <div className="slide-enter flex-1 h-full min-h-0 flex flex-col gap-3 overflow-hidden">
 
-      {/* Active Remote Session Banner */}
-      {remoteState.status !== 'IDLE' && (
-        <section className="bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          {remoteState.status === 'CONNECTED' ? (
-            <>
-              <div className="space-y-1 min-w-0">
-                <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  Encrypted Session Connected · {remoteState.metrics.tlsProtocol}
-                  {remoteState.metrics.activeAppName ? ` · Active App: ${remoteState.metrics.activeAppName}` : ''}
-                </p>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white truncate">
-                  {remoteState.metrics.peerName}
-                </h3>
-                <p className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                  {remoteState.metrics.host}:{remoteState.metrics.port} · RTT {remoteState.metrics.rttMs} ms ·{' '}
-                  {remoteState.metrics.peerPlatform}
-                  {remoteState.metrics.batteryPercent !== null
-                    ? ` · Battery ${remoteState.metrics.batteryPercent}%`
-                    : ''}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onOpenViewer(false)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
-                >
-                  <Monitor className="w-3.5 h-3.5" />
-                  Open Remote Control
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenViewer(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  View Only
-                </button>
-                <button
-                  type="button"
-                  onClick={onDisconnect}
-                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
-                >
-                  Disconnect
-                </button>
-              </div>
-            </>
-          ) : remoteState.status === 'PAIRING_REQUIRED' ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                onSubmitPin(pinPromptInput, trustDuration);
-              }}
-              className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-            >
-              <div>
-                <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                  PIN Required for {remoteState.peerName}
-                </p>
-                <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                  {remoteState.host}:{remoteState.port} · FP: {remoteState.fingerprint.slice(0, 26)}…
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={pinPromptInput}
-                  onChange={(e) => setPinPromptInput(e.target.value)}
-                  placeholder="6-digit PIN"
-                  maxLength={6}
-                  required
-                  className="w-32 px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
-                >
-                  Authenticate
-                </button>
-                <button
-                  type="button"
-                  onClick={onDisconnect}
-                  className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-[#22304A] whitespace-nowrap shrink-0"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="w-full flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                  {remoteState.status === 'CONNECTING' && `Connecting to ${remoteState.peerName}...`}
-                  {remoteState.status === 'AWAITING_APPROVAL' &&
-                    `Waiting for approval on ${remoteState.peerName}...`}
-                  {remoteState.status === 'ERROR' && remoteState.message}
-                  {remoteState.status === 'RECONNECTING' &&
-                    `Reconnecting to ${remoteState.peerName} (Attempt ${remoteState.attempt})...`}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onDisconnect}
-                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-[#22304A] whitespace-nowrap shrink-0"
+      {/* Active Remote Session Banner on Non-Screen Tabs */}
+      {subTab !== 'devices' && remoteState.status !== 'IDLE' && (
+        <section className="wl-pane shrink-0">
+          <div className="px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            {remoteState.status === 'CONNECTED' ? (
+              <>
+                <div className="space-y-1 min-w-0">
+                  <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                    Encrypted Session Connected · {remoteState.metrics.tlsProtocol}
+                    {remoteState.metrics.activeAppName ? ` · Active App: ${remoteState.metrics.activeAppName}` : ''}
+                  </p>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-white truncate">
+                    {remoteState.metrics.peerName}
+                  </h3>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    {remoteState.metrics.host}:{remoteState.metrics.port} · RTT {remoteState.metrics.rttMs} ms ·{' '}
+                    {remoteState.metrics.peerPlatform}
+                    {remoteState.metrics.batteryPercent !== null
+                      ? ` · Battery ${remoteState.metrics.batteryPercent}%`
+                      : ''}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onOpenViewer(false)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    Open Remote Control
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenViewer(true)}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    View Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDisconnect(activeRemoteSlot)}
+                    className="px-3.5 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              </>
+            ) : remoteState.status === 'PAIRING_REQUIRED' ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onSubmitPin(pinPromptInput, trustDuration, activeRemoteSlot);
+                }}
+                className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-4"
               >
-                Dismiss
-              </button>
-            </div>
-          )}
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    PIN Required for {remoteState.peerName}
+                  </p>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {remoteState.host}:{remoteState.port} · FP: {remoteState.fingerprint.slice(0, 26)}…
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={pinPromptInput}
+                    onChange={(e) => setPinPromptInput(e.target.value)}
+                    placeholder="6-digit PIN"
+                    maxLength={6}
+                    required
+                    className="w-32 px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
+                  >
+                    Authenticate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDisconnect(activeRemoteSlot)}
+                    className="px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="w-full flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {remoteState.status === 'CONNECTING' && `Connecting to ${remoteState.peerName}...`}
+                    {remoteState.status === 'AWAITING_APPROVAL' &&
+                      `Waiting for approval on ${remoteState.peerName}...`}
+                    {remoteState.status === 'ERROR' && remoteState.message}
+                    {remoteState.status === 'RECONNECTING' &&
+                      `Reconnecting to ${remoteState.peerName} (Attempt ${remoteState.attempt})...`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onDisconnect(activeRemoteSlot)}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </div>
         </section>
       )}
 
-      {/* Sub-Tab 1: Devices & Connect (Exact Mockup Composition) */}
-      {subTab === 'devices' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-            {/* Left Card: Discovered Wi-Fi, Hotspot & LAN Peers */}
-            <section className="lg:col-span-7 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl flex flex-col justify-between overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-200 dark:border-[#22304A] flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#38BDF8] flex items-center justify-center shrink-0">
-                    <Wifi className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      Discovered Wi-Fi, Hotspot & LAN Peers
-                    </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      UDP 47899 · mDNS 5353 · Subnet Scan Auto-Connect
-                    </p>
-                  </div>
-                </div>
+      {/* Sub-Tab 1: Live Screen View & Control (1 Screen + 4 Tabs + 4-Device Quad Monitor) */}
+      {subTab === 'devices' && (() => {
+        const slots: RemoteConnectionState[] = remoteSlots && remoteSlots.length === 4
+          ? remoteSlots
+          : [remoteState, { status: 'IDLE' }, { status: 'IDLE' }, { status: 'IDLE' }];
+        const frames: (string | null)[] = slotScreenFrames && slotScreenFrames.length === 4
+          ? slotScreenFrames
+          : [latestScreenFrame, null, null, null];
 
-                <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono rounded-lg bg-slate-100 dark:bg-[#0E1525] border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 tabular-nums">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        discoveredPeers.length > 0 ? 'bg-emerald-500' : 'bg-emerald-500/70'
-                      }`}
-                    />
-                    {discoveredPeers.length} online
-                  </span>
-                  {onAutoConnectLan && (
-                    <button
-                      type="button"
-                      onClick={() => onAutoConnectLan()}
-                      disabled={lanScanning}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      <Wifi className="w-3.5 h-3.5" />
-                      Auto-Connect LAN
-                    </button>
-                  )}
+        const connectedCount = slots.filter((s) => s.status === 'CONNECTED').length;
+        const activeSlotState = slots[activeRemoteSlot] || { status: 'IDLE' };
+        const activeConnectedName =
+          activeSlotState.status === 'CONNECTED'
+            ? activeSlotState.metrics.peerName
+            : connectedCount > 0
+            ? `${connectedCount} Screen${connectedCount > 1 ? 's' : ''} Active`
+            : null;
+        const activeConnectedPlatform =
+          activeSlotState.status === 'CONNECTED' ? activeSlotState.metrics.peerPlatform : null;
+
+        const connectPeerToSlot = (peer: DiscoveredPeer, slotIdx: number) => {
+          onSelectRemoteSlot?.(slotIdx);
+          onConnectManual({
+            peerId: peer.peerId,
+            deviceName: peer.deviceName,
+            platform: peer.platform,
+            host: peer.host,
+            port: peer.port,
+            durationKey: preferences.defaultTrustDuration,
+            slotIndex: slotIdx,
+          });
+        };
+
+        const openQrForSlot = (slotIdx: number) => {
+          setModalTargetSlot(slotIdx);
+          setShowQrModal(true);
+        };
+
+        return (
+          <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+            <PageHeaderBanner
+              icon={MonitorSmartphone}
+              title="Screen View & Control"
+              subtitle="Tap to connect 1 screen, switch across 4 device tabs, or control all 4 devices together"
+              connectedPeerName={activeConnectedName}
+              connectedPeerPlatform={activeConnectedPlatform}
+              hostDiscoverable={hostDiscoverable}
+              onDeviceCardClick={() =>
+                activeSlotState.status === 'CONNECTED'
+                  ? onOpenViewer(false)
+                  : onAutoConnectLan?.({ slotIndex: activeRemoteSlot })
+              }
+            />
+
+            {/* Screen Mode Switcher + 4 Device Tabs + 1-Tap Connect Bar */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* 1 Screen vs 4 Screens Quad Switcher */}
+                <div className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#0D1628]">
                   <button
                     type="button"
-                    onClick={onRescanLan}
-                    disabled={lanScanning}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#1B253B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#23314D] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    onClick={() => setScreenLayout('single')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 ${
+                      screenLayout === 'single'
+                        ? 'wl-btn-primary'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
                   >
-                    <Radar
-                      className={`w-3.5 h-3.5 text-blue-600 dark:text-[#60A5FA] ${
-                        lanScanning ? 'animate-spin' : ''
-                      }`}
-                    />
-                    {lanScanning ? 'Scanning…' : 'Rescan LAN'}
+                    <Monitor className="w-3.5 h-3.5" />
+                    1 Screen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScreenLayout('quad')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 ${
+                      screenLayout === 'quad'
+                        ? 'wl-btn-primary'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    4 Screens ({connectedCount}/4)
                   </button>
                 </div>
-              </div>
 
-              {discoveredPeers.length === 0 ? (
-                <div className="px-6 py-10 flex-1 flex flex-col items-center justify-center text-center space-y-4">
-                  {/* Custom Crisp Laptop + Mobile + Signal SVG Illustration */}
-                  <svg
-                    width="180"
-                    height="108"
-                    viewBox="0 0 180 108"
-                    fill="none"
-                    aria-hidden="true"
-                    className="select-none"
-                  >
-                    <ellipse cx="90" cy="96" rx="74" ry="8" fill="currentColor" className="text-slate-200/70 dark:text-[#0B1120]" />
-                    {/* Wi-Fi Waves */}
-                    <path d="M77 20C84 13 96 13 103 20" stroke="#38BDF8" strokeWidth="3.5" strokeLinecap="round" />
-                    <path d="M82 26C86.5 21.5 93.5 21.5 98 26" stroke="#2B7FFF" strokeWidth="3.5" strokeLinecap="round" />
-                    <circle cx="90" cy="31" r="2.2" fill="#38BDF8" />
-                    {/* Laptop */}
-                    <rect x="36" y="42" width="76" height="44" rx="5" fill="#1E293B" stroke="#475569" strokeWidth="2" />
-                    <rect x="42" y="47" width="64" height="34" rx="2" fill="#0F172A" />
-                    <path d="M26 88H122L116 94H32L26 88Z" fill="#334155" />
-                    {/* Smartphone */}
-                    <rect x="122" y="38" width="28" height="52" rx="5" fill="#1E293B" stroke="#475569" strokeWidth="2" />
-                    <rect x="126" y="44" width="20" height="40" rx="2" fill="#0F172A" />
-                    <rect x="133" y="41" width="6" height="1.5" rx="0.75" fill="#64748B" />
-                  </svg>
+                {/* 4 Clickable Device Tabs */}
+                <div className="inline-flex flex-wrap items-center gap-1.5">
+                  {[0, 1, 2, 3].map((slotIdx) => {
+                    const st = slots[slotIdx];
+                    const isFocused = screenLayout === 'single' && activeRemoteSlot === slotIdx;
+                    const dotColor =
+                      st.status === 'CONNECTED'
+                        ? 'bg-emerald-400'
+                        : st.status === 'CONNECTING' ||
+                          st.status === 'PAIRING_REQUIRED' ||
+                          st.status === 'AWAITING_APPROVAL'
+                        ? 'bg-amber-400 animate-pulse'
+                        : st.status === 'ERROR'
+                        ? 'bg-red-400'
+                        : 'bg-slate-400';
+                    const tabLabel =
+                      st.status === 'CONNECTED' ? st.metrics.peerName : `Tab ${slotIdx + 1}`;
 
-                  <div className="space-y-1.5 max-w-md">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                      No peers discovered on Wi-Fi, Hotspot, or LAN yet
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      Open Host Mode or Auto-Connect on your WiFiLink Android APK on the same Wi-Fi/Hotspot network (NSD _wifilink._tcp · UDP 47899), or tap Pair QR URI / Manual IP Connect in the sidebar.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-[#22304A] flex-1">
-                  {discoveredPeers.map((peer) => (
-                    <div key={peer.peerId} className="p-4 flex items-center justify-between gap-4">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-[#1B2A4A] flex items-center justify-center shrink-0">
-                          {peer.platform === 'DESKTOP' ? (
-                            <Laptop className="w-4 h-4 text-blue-600 dark:text-[#60A5FA]" />
-                          ) : (
-                            <Smartphone className="w-4 h-4 text-blue-600 dark:text-[#60A5FA]" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                            {peer.deviceName}
-                          </p>
-                          <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                            {peer.platform} · {peer.host}:{peer.port} · {peer.discoverySource} ·{' '}
-                            {peer.trustStatus === 'TRUSTED_ACTIVE'
-                              ? 'Trusted'
-                              : preferences.autoApproveSameLan
-                              ? 'Same-LAN Auto'
-                              : 'Needs PIN'}
-                          </p>
-                        </div>
-                      </div>
+                    return (
                       <button
+                        key={slotIdx}
                         type="button"
-                        onClick={() =>
-                          onConnectManual({
-                            peerId: peer.peerId,
-                            deviceName: peer.deviceName,
-                            platform: peer.platform,
-                            host: peer.host,
-                            port: peer.port,
-                            durationKey: preferences.defaultTrustDuration,
-                          })
-                        }
-                        className="px-3.5 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                        onClick={() => {
+                          onSelectRemoteSlot?.(slotIdx);
+                          setScreenLayout('single');
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border transition-all whitespace-nowrap shrink-0 ${
+                          isFocused
+                            ? 'wl-btn-primary border-transparent'
+                            : 'wl-btn-secondary'
+                        }`}
                       >
-                        Connect
+                        <span className={`w-2 h-2 rounded-full ${dotColor}`} />
+                        <span className="max-w-[96px] truncate">{tabLabel}</span>
                       </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
-              )}
-            </section>
-
-            {/* Right Card: WireProtocol & UDP Packet Log */}
-            <section className="lg:col-span-5 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl flex flex-col justify-between overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <Activity className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                    WireProtocol & UDP Packet Log
-                  </h2>
-                </div>
-                <span className="px-2 py-0.5 rounded-md text-xs font-mono bg-slate-100 dark:bg-[#0E1525] border border-slate-200 dark:border-[#22304A] text-slate-500 dark:text-slate-300">
-                  0x574C
-                </span>
               </div>
 
-              <div className="p-4 space-y-2.5 flex-1 max-h-72 overflow-y-auto">
-                {protocolLogs.length === 0 ? (
-                  <p className="py-12 text-xs text-slate-500 text-center">
-                    Host beacon or connect to a peer to inspect live TLS, UDP 47899 & WebSocket packets.
-                  </p>
-                ) : (
-                  protocolLogs.slice(0, 5).map((log) => (
-                    <div
-                      key={log.id}
-                      className="px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0E1525] border border-slate-200/70 dark:border-[#1E293B] text-xs font-mono space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${
-                              log.direction === 'IN' ? 'bg-emerald-500' : 'bg-[#2B7FFF]'
-                            }`}
-                          />
-                          <span
-                            className={
-                              log.direction === 'IN'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-semibold truncate'
-                                : 'text-blue-600 dark:text-[#60A5FA] font-semibold truncate'
-                            }
-                          >
-                            {log.direction} · {log.channel} · {log.type}
-                          </span>
-                        </span>
-                        <span className="text-slate-400 tabular-nums shrink-0">
-                          {formatClockTime(log.timestampMs)}
-                        </span>
-                      </div>
-                      <p className="text-slate-500 dark:text-slate-400 truncate pl-4">
-                        {log.summary}
-                      </p>
-                    </div>
-                  ))
+              {/* Quick Connect Actions (Auto-Connect & QR only) */}
+              <div className="flex flex-wrap items-center gap-2">
+                {onAutoConnectLan && (
+                  <button
+                    type="button"
+                    disabled={lanScanning}
+                    onClick={() =>
+                      screenLayout === 'quad'
+                        ? onAutoConnectLan({ connectAll: true })
+                        : onAutoConnectLan({ slotIndex: activeRemoteSlot })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-primary disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Wifi className="w-3.5 h-3.5" />
+                    {screenLayout === 'quad' ? 'Connect All 4' : 'Tap to Connect'}
+                  </button>
                 )}
-              </div>
 
-              <div className="px-4 py-3 border-t border-slate-200/70 dark:border-[#1E293B] flex justify-end">
                 <button
                   type="button"
-                  onClick={() => setShowFullLogsModal(true)}
-                  className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#1B253B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#23314D] whitespace-nowrap shrink-0"
+                  onClick={() => openQrForSlot(activeRemoteSlot)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                 >
-                  <FileText className="w-3.5 h-3.5 text-slate-400" />
-                  View Full Logs ({protocolLogs.length})
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <QrCode className="w-3.5 h-3.5 text-slate-400" />
+                  Pair QR
+                </button>
+
+                {screenLayout === 'quad' && connectedCount > 0 && onDisconnectAll && (
+                  <button
+                    type="button"
+                    onClick={onDisconnectAll}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+                  >
+                    <PhoneOff className="w-3.5 h-3.5" />
+                    Disconnect All
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onRescanLan}
+                  disabled={lanScanning}
+                  className="p-2 rounded-lg wl-btn-icon"
+                  title="Rescan Wi-Fi & LAN devices"
+                  aria-label="Rescan Wi-Fi & LAN devices"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${lanScanning ? 'animate-spin' : ''}`} />
                 </button>
               </div>
-            </section>
-          </div>
+            </div>
 
-          {/* Bottom Readiness & Quick Access Strip matching design */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-            <section className="lg:col-span-8 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-center gap-4 min-w-0">
-                <div className="w-12 h-12 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center justify-center shrink-0">
-                  <Check className="w-6 h-6" />
-                </div>
-                <div className="min-w-0">
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    {isRemoteConnected
-                      ? 'Encrypted Session Active'
-                      : hostDiscoverable
-                      ? `WiFiLink Ready on Port ${hostPort || 49152}`
-                      : 'WiFiLink Ready!'}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Connect your devices on Wi-Fi, Hotspot, or LAN and enjoy seamless remote access.
-                  </p>
-                </div>
+            {/* Active Screen View: 1 Screen OR 4-Device Quad Matrix fitted cleanly in viewport */}
+            {screenLayout === 'single' ? (
+              <div className="flex-1 min-h-0 flex flex-col">
+                <ScreenControlSurface
+                  slotIndex={activeRemoteSlot}
+                  slotState={activeSlotState}
+                  screenFrame={frames[activeRemoteSlot]}
+                  touchMode={preferences.defaultTouchMode}
+                  discoveredPeers={discoveredPeers}
+                  lanScanning={lanScanning}
+                  onAutoConnectSlot={(idx) => onAutoConnectLan?.({ slotIndex: idx })}
+                  onConnectPeer={connectPeerToSlot}
+                  onOpenQrForSlot={openQrForSlot}
+                  onSubmitPin={(pin, idx) => onSubmitPin(pin, trustDuration, idx)}
+                  onDisconnect={(idx) => onDisconnect(idx)}
+                  onSendInput={(payload, idx) => onSendControl(payload, idx)}
+                  onSendSystemAction={(action, idx) => onSendSystemAction(action, idx)}
+                  onOpenFullscreen={(idx) => {
+                    onSelectRemoteSlot?.(idx);
+                    onOpenViewer(false);
+                  }}
+                  onToggleTouchMode={(mode) => onUpdatePreferences({ defaultTouchMode: mode })}
+                  audioState={audioState}
+                  onToggleAudio={onToggleRemoteAudio}
+                />
               </div>
-
-              {/* Clean Multi-Device Silhouette SVG */}
-              <svg
-                width="136"
-                height="58"
-                viewBox="0 0 136 58"
-                fill="none"
-                aria-hidden="true"
-                className="shrink-0 self-end sm:self-center select-none"
-              >
-                <rect x="6" y="14" width="52" height="32" rx="3" fill="#1E293B" stroke="#475569" strokeWidth="1.5" />
-                <rect x="10" y="18" width="44" height="24" rx="1.5" fill="#0F172A" />
-                <path d="M2 48H62L59 52H5L2 48Z" fill="#334155" />
-                <rect x="68" y="8" width="34" height="44" rx="4" fill="#1E293B" stroke="#475569" strokeWidth="1.5" />
-                <rect x="72" y="12" width="26" height="36" rx="1.5" fill="#0F172A" />
-                <rect x="108" y="18" width="20" height="34" rx="3.5" fill="#1E293B" stroke="#475569" strokeWidth="1.5" />
-                <rect x="111" y="22" width="14" height="26" rx="1.5" fill="#0F172A" />
-              </svg>
-            </section>
-
-            <section className="lg:col-span-4 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl px-5 py-5 flex items-center justify-between gap-4">
-              <div className="space-y-2.5 min-w-0">
-                <div className="flex items-center gap-2">
-                  <Crown className="w-4 h-4 text-amber-500 shrink-0" />
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                    Host Mode &amp; Quick Pair
-                  </h3>
-                </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Direct Android APK &amp; Desktop LAN link
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={onOpenHostMode}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
-                  >
-                    Open Host Mode
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowQrModal(true)}
-                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B253B] whitespace-nowrap shrink-0"
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    Pair QR
-                  </button>
-                </div>
+            ) : (
+              <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-2 grid-rows-4 sm:grid-rows-2 gap-2.5 overflow-hidden">
+                {[0, 1, 2, 3].map((slotIdx) => (
+                  <ScreenControlSurface
+                    key={slotIdx}
+                    compact
+                    slotIndex={slotIdx}
+                    slotState={slots[slotIdx]}
+                    screenFrame={frames[slotIdx]}
+                    touchMode={preferences.defaultTouchMode}
+                    discoveredPeers={discoveredPeers}
+                    lanScanning={lanScanning}
+                    onFocusSingleScreen={(idx) => {
+                      onSelectRemoteSlot?.(idx);
+                      setScreenLayout('single');
+                    }}
+                    onAutoConnectSlot={(idx) => onAutoConnectLan?.({ slotIndex: idx })}
+                    onConnectPeer={connectPeerToSlot}
+                    onOpenQrForSlot={openQrForSlot}
+                    onSubmitPin={(pin, idx) => onSubmitPin(pin, trustDuration, idx)}
+                    onDisconnect={(idx) => onDisconnect(idx)}
+                    onSendInput={(payload, idx) => onSendControl(payload, idx)}
+                    onSendSystemAction={(action, idx) => onSendSystemAction(action, idx)}
+                  />
+                ))}
               </div>
-            </section>
+            )}
+
+            <PageStatusBanner
+              headline={
+                connectedCount > 0
+                  ? `${connectedCount} device screen${connectedCount > 1 ? 's' : ''} connected & interactive.`
+                  : hostDiscoverable
+                  ? `Ready for 1-screen or 4-device multi-screen control (TLS ${hostPort || 49152}).`
+                  : 'Tap to connect 1 screen or monitor & control up to 4 devices at once.'
+              }
+              description="Click, swipe, scroll, inject text, and trigger system actions across 1 screen or all 4 quad devices."
+              isConnected={connectedCount > 0}
+              isLanReady={hostDiscoverable}
+            />
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Sub-Tab 2: Dual-Pane Bidirectional File Manager matching attached UI */}
       {subTab === 'files' && (
-        <div className="space-y-4">
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+          <PageHeaderBanner
+            icon={Folder}
+            title="File Manager"
+            subtitle="Manage files between your desktop and remote Android device"
+            connectedPeerName={
+              isRemoteConnected && remoteState.status === 'CONNECTED'
+                ? remoteState.metrics.peerName
+                : null
+            }
+            connectedPeerPlatform={
+              isRemoteConnected && remoteState.status === 'CONNECTED'
+                ? remoteState.metrics.peerPlatform
+                : null
+            }
+            hostDiscoverable={hostDiscoverable}
+            onDeviceCardClick={() =>
+              isRemoteConnected
+                ? onOpenViewer(false)
+                : onAutoConnectLan?.({ slotIndex: activeRemoteSlot })
+            }
+          />
+
           {/* Top Action Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => setFileSource('local')}
                 className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl transition-all whitespace-nowrap shrink-0 ${
-                  fileSource === 'local'
-                    ? 'wl-btn-primary'
-                    : 'bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200'
+                  fileSource === 'local' ? 'wl-btn-primary' : 'wl-btn-secondary'
                 }`}
               >
                 <Monitor className="w-3.5 h-3.5" />
-                Desktop Shared
+                <span>Desktop Shared</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-80" />
               </button>
 
               <button
@@ -991,25 +984,28 @@ export function RemoteDashboardView({
                   if (isRemoteConnected) {
                     onRefreshRemoteFiles(remotePath);
                   } else {
-                    setShowManualModal(true);
+                    onAutoConnectLan?.({ slotIndex: activeRemoteSlot });
                   }
                 }}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl border transition-all whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl transition-all whitespace-nowrap shrink-0 ${
                   fileSource === 'remote' && isRemoteConnected
-                    ? 'wl-btn-primary border-transparent'
-                    : 'bg-white dark:bg-[#141D2F] border-slate-200 dark:border-[#22304A] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1B263B]'
+                    ? 'wl-btn-primary'
+                    : 'wl-btn-secondary'
                 }`}
               >
-                <MonitorSmartphone className="w-3.5 h-3.5" />
-                {isRemoteConnected && remoteState.status === 'CONNECTED'
-                  ? `Remote (${remoteState.metrics.peerName})`
-                  : 'Remote Device (Disconnected)'}
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>
+                  {isRemoteConnected && remoteState.status === 'CONNECTED'
+                    ? `Remote (${remoteState.metrics.peerName})`
+                    : 'Remote Device'}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-80" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowFolderComposer((v) => !v)}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
               >
                 <FolderPlus className="w-3.5 h-3.5 text-slate-400" />
                 New folder
@@ -1051,7 +1047,7 @@ export function RemoteDashboardView({
                       : '';
                     onRefreshFiles(parent);
                   }}
-                  className="px-2 py-1 text-[11px] font-sans font-medium rounded-md border border-slate-200 dark:border-[#22304A] text-blue-600 dark:text-[#60A5FA] hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                  className="px-2.5 py-1 text-[11px] font-sans font-semibold rounded-lg wl-btn-secondary text-blue-600 dark:text-[#60A5FA] whitespace-nowrap shrink-0"
                 >
                   Up Level
                 </button>
@@ -1062,7 +1058,7 @@ export function RemoteDashboardView({
                   onRefreshFiles(localPath);
                   if (isRemoteConnected) onRefreshRemoteFiles(remotePath);
                 }}
-                className="p-2 rounded-lg border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#141D2F] text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                className="p-2 rounded-lg wl-btn-icon"
                 aria-label="Sync storage panes"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -1080,7 +1076,7 @@ export function RemoteDashboardView({
                 setFolderDraft('');
                 setShowFolderComposer(false);
               }}
-              className="bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-3 flex flex-wrap items-center gap-2"
+              className="wl-pane p-3 flex-row flex-wrap items-center gap-2"
             >
               <FolderPlus className="w-4 h-4 text-amber-400 shrink-0 ml-1" />
               <input
@@ -1103,7 +1099,7 @@ export function RemoteDashboardView({
                   setShowFolderComposer(false);
                   setFolderDraft('');
                 }}
-                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-500 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 text-xs font-medium rounded-lg wl-btn-secondary whitespace-nowrap shrink-0"
               >
                 Cancel
               </button>
@@ -1120,7 +1116,7 @@ export function RemoteDashboardView({
           )}
 
           {/* Dual-Pane Side-by-Side Storage Browser */}
-          <div className="grid grid-cols-1 xl:grid-cols-[1fr_auto_1fr] gap-3 items-stretch">
+          <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[1fr_auto_1fr] gap-3 items-stretch">
             {/* LEFT PANE: Desktop Internal Storage (Drag-and-Drop enabled) */}
             <section
               onDragOver={(e) => {
@@ -1135,16 +1131,16 @@ export function RemoteDashboardView({
                   onUploadFiles(e.dataTransfer.files);
                 }
               }}
-              className={`bg-white dark:bg-[#141D2F] border rounded-xl flex flex-col overflow-hidden transition-all ${
+              className={`wl-pane h-full min-h-0 transition-all ${
                 isDragOverLocal
                   ? 'border-[#2B7FFF] ring-2 ring-[#2B7FFF]/40'
                   : fileSource === 'local'
                   ? 'border-slate-300 dark:border-[#2B3D5E]'
-                  : 'border-slate-200 dark:border-[#22304A]'
+                  : ''
               }`}
             >
               {/* Pane Header */}
-              <div className="px-4 py-3.5 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between gap-3">
+              <div className="wl-pane-header">
                 <div className="flex items-center gap-3 min-w-0">
                   <Monitor className="w-5 h-5 text-slate-500 dark:text-slate-300 shrink-0" />
                   <div className="min-w-0">
@@ -1160,7 +1156,7 @@ export function RemoteDashboardView({
                   <button
                     type="button"
                     onClick={() => onRefreshFiles(localPath)}
-                    className="p-2 rounded-lg text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B263B]"
+                    className="p-2 rounded-lg wl-btn-icon"
                     aria-label="Refresh desktop storage"
                   >
                     <RefreshCw className="w-4 h-4" />
@@ -1168,7 +1164,7 @@ export function RemoteDashboardView({
                   <button
                     type="button"
                     onClick={() => setShowNoteModal(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-contrast whitespace-nowrap shrink-0"
                   >
                     <FilePlus2 className="w-3.5 h-3.5" />
                     Save Note
@@ -1177,7 +1173,7 @@ export function RemoteDashboardView({
               </div>
 
               {/* Search, Filter & View Controls */}
-              <div className="p-3 border-b border-slate-200/70 dark:border-[#1E293B] flex items-center gap-2">
+              <div className="wl-pane-toolbar">
                 <div className="relative flex-1 min-w-0">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -1200,31 +1196,45 @@ export function RemoteDashboardView({
                     setLocalFilter(order[(order.indexOf(localFilter) + 1) % order.length]);
                   }}
                   title={`Filter: ${localFilter}`}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg whitespace-nowrap shrink-0 ${
                     localFilter !== 'all'
-                      ? 'border-[#2B7FFF] bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#60A5FA]'
-                      : 'border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] text-slate-500 dark:text-slate-300'
+                      ? 'border border-[#2B7FFF] bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#60A5FA]'
+                      : 'wl-btn-icon'
                   }`}
                 >
                   <Filter className="w-3.5 h-3.5" />
                   {localFilter !== 'all' && <span className="capitalize">{localFilter}</span>}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setLocalViewMode((m) => (m === 'list' ? 'grid' : 'list'))}
-                  aria-label="Toggle desktop view mode"
-                  className="p-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
-                >
-                  {localViewMode === 'list' ? (
+                <div className="inline-flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-[#1D3254] bg-slate-100 dark:bg-[#081224] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setLocalViewMode('grid')}
+                    aria-label="Desktop grid view"
+                    className={`p-1.5 rounded-md transition-colors ${
+                      localViewMode === 'grid'
+                        ? 'bg-[#2B82FF] text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
                     <LayoutGrid className="w-3.5 h-3.5" />
-                  ) : (
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLocalViewMode('list')}
+                    aria-label="Desktop list view"
+                    className={`p-1.5 rounded-md transition-colors ${
+                      localViewMode === 'list'
+                        ? 'bg-[#2B82FF] text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
                     <List className="w-3.5 h-3.5" />
-                  )}
-                </button>
+                  </button>
+                </div>
               </div>
 
               {/* File List or Grid */}
-              <div className="flex-1 min-h-[300px] overflow-x-auto">
+              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
                 {processedLocalFiles.length === 0 ? (
                   <div className="py-16 px-6 text-center space-y-2">
                     <p className="text-sm font-medium text-slate-900 dark:text-white">
@@ -1491,7 +1501,7 @@ export function RemoteDashboardView({
               </div>
 
               {/* Pane Footer Summary & Batch Actions */}
-              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-[#22304A] bg-slate-50/40 dark:bg-[#0E1525]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <div className="wl-pane-footer">
                 <span>
                   {processedLocalFiles.length} items · {formatBytes(localTotalBytes)}
                 </span>
@@ -1523,30 +1533,31 @@ export function RemoteDashboardView({
             </section>
 
             {/* CENTER BIDIRECTIONAL SYNC / TRANSFER CONTROL */}
-            <div className="flex xl:flex-col items-center justify-center py-1">
-              <div className="hidden xl:block w-px flex-1 bg-slate-200 dark:bg-[#22304A]" />
+            <div className="flex xl:flex-col items-center justify-center py-2 px-1 gap-2">
+              <div className="hidden xl:block w-px flex-1 bg-slate-200 dark:bg-[#1A2D4C]" />
               <button
                 type="button"
                 onClick={handleBidirectionalTransfer}
                 title="Transfer selected files between Desktop & Remote Device"
-                aria-label="Bidirectional file transfer"
-                className="my-2 w-10 h-10 rounded-full bg-white dark:bg-[#1B263B] border border-slate-200 dark:border-[#2E4266] hover:border-[#2B7FFF] text-slate-600 dark:text-slate-200 hover:text-[#2B7FFF] flex items-center justify-center shadow-sm transition-colors shrink-0"
+                aria-label="Transfer Files"
+                className="w-11 h-11 rounded-full wl-btn-primary flex items-center justify-center shadow-lg shrink-0"
               >
                 <ArrowLeftRight className="w-4 h-4" />
               </button>
-              <div className="hidden xl:block w-px flex-1 bg-slate-200 dark:bg-[#22304A]" />
+              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 text-center leading-tight whitespace-nowrap">
+                Transfer<span className="hidden xl:inline"><br /></span><span className="xl:hidden"> </span>Files
+              </span>
+              <div className="hidden xl:block w-px flex-1 bg-slate-200 dark:bg-[#1A2D4C]" />
             </div>
 
             {/* RIGHT PANE: Remote Device Internal Storage */}
             <section
-              className={`bg-white dark:bg-[#141D2F] border rounded-xl flex flex-col overflow-hidden ${
-                fileSource === 'remote'
-                  ? 'border-slate-300 dark:border-[#2B3D5E]'
-                  : 'border-slate-200 dark:border-[#22304A]'
+              className={`wl-pane h-full min-h-0 ${
+                fileSource === 'remote' ? 'border-slate-300 dark:border-[#2B3D5E]' : ''
               }`}
             >
               {/* Pane Header */}
-              <div className="px-4 py-3.5 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between gap-3">
+              <div className="wl-pane-header">
                 <div className="flex items-center gap-3 min-w-0">
                   <Smartphone className="w-5 h-5 text-slate-500 dark:text-slate-300 shrink-0" />
                   <div className="min-w-0">
@@ -1565,7 +1576,7 @@ export function RemoteDashboardView({
                     <button
                       type="button"
                       onClick={() => setShowRemoteFolderComposer((v) => !v)}
-                      className="p-2 rounded-lg text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B263B]"
+                      className="p-2 rounded-lg wl-btn-icon"
                       aria-label="New folder on remote device"
                       title="New folder on remote device"
                     >
@@ -1576,9 +1587,9 @@ export function RemoteDashboardView({
                     type="button"
                     onClick={() => {
                       if (isRemoteConnected) onRefreshRemoteFiles(remotePath);
-                      else setShowManualModal(true);
+                      else onAutoConnectLan?.({ slotIndex: activeRemoteSlot });
                     }}
-                    className="p-2 rounded-lg text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B263B]"
+                    className="p-2 rounded-lg wl-btn-icon"
                     aria-label="Refresh remote device storage"
                   >
                     <RefreshCw className="w-4 h-4" />
@@ -1586,7 +1597,7 @@ export function RemoteDashboardView({
                   <button
                     type="button"
                     onClick={() => setShowNoteModal(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-contrast whitespace-nowrap shrink-0"
                   >
                     <FilePlus2 className="w-3.5 h-3.5" />
                     Save Note
@@ -1603,7 +1614,7 @@ export function RemoteDashboardView({
                     setRemoteFolderDraft('');
                     setShowRemoteFolderComposer(false);
                   }}
-                  className="px-3 py-2 border-b border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] flex items-center gap-2"
+                  className="wl-pane-toolbar bg-slate-50 dark:bg-[#0E1525]"
                 >
                   <input
                     type="text"
@@ -1622,7 +1633,7 @@ export function RemoteDashboardView({
                   <button
                     type="button"
                     onClick={() => setShowRemoteFolderComposer(false)}
-                    className="px-2 py-1 text-xs text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                    className="px-2.5 py-1 text-xs rounded-lg wl-btn-secondary"
                   >
                     Cancel
                   </button>
@@ -1630,7 +1641,7 @@ export function RemoteDashboardView({
               )}
 
               {/* Search, Filter & View Controls */}
-              <div className="p-3 border-b border-slate-200/70 dark:border-[#1E293B] flex items-center gap-2">
+              <div className="wl-pane-toolbar">
                 <div className="relative flex-1 min-w-0">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -1653,31 +1664,45 @@ export function RemoteDashboardView({
                     setRemoteFilter(order[(order.indexOf(remoteFilter) + 1) % order.length]);
                   }}
                   title={`Filter: ${remoteFilter}`}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg whitespace-nowrap shrink-0 ${
                     remoteFilter !== 'all'
-                      ? 'border-[#2B7FFF] bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#60A5FA]'
-                      : 'border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] text-slate-500 dark:text-slate-300'
+                      ? 'border border-[#2B7FFF] bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#60A5FA]'
+                      : 'wl-btn-icon'
                   }`}
                 >
                   <Filter className="w-3.5 h-3.5" />
                   {remoteFilter !== 'all' && <span className="capitalize">{remoteFilter}</span>}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setRemoteViewMode((m) => (m === 'list' ? 'grid' : 'list'))}
-                  aria-label="Toggle remote view mode"
-                  className="p-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
-                >
-                  {remoteViewMode === 'list' ? (
+                <div className="inline-flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-[#1D3254] bg-slate-100 dark:bg-[#081224] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRemoteViewMode('grid')}
+                    aria-label="Remote grid view"
+                    className={`p-1.5 rounded-md transition-colors ${
+                      remoteViewMode === 'grid'
+                        ? 'bg-[#2B82FF] text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
                     <LayoutGrid className="w-3.5 h-3.5" />
-                  ) : (
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRemoteViewMode('list')}
+                    aria-label="Remote list view"
+                    className={`p-1.5 rounded-md transition-colors ${
+                      remoteViewMode === 'list'
+                        ? 'bg-[#2B82FF] text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
                     <List className="w-3.5 h-3.5" />
-                  )}
-                </button>
+                  </button>
+                </div>
               </div>
 
               {/* Remote File Table / Empty Standby State */}
-              <div className="flex-1 min-h-[300px] overflow-x-auto">
+              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
                 {!isRemoteConnected ? (
                   <div className="flex flex-col h-full">
                     <div className="border-b border-slate-200 dark:border-[#22304A] bg-slate-50/60 dark:bg-[#0E1525]/60 px-4 py-2.5 grid grid-cols-12 text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -1685,7 +1710,7 @@ export function RemoteDashboardView({
                       <span className="col-span-2">Size</span>
                       <span className="col-span-4">Modified</span>
                     </div>
-                    <div className="flex-1 py-12 px-6 flex flex-col items-center justify-center text-center space-y-3">
+                    <div className="flex-1 py-8 px-6 flex flex-col items-center justify-center text-center space-y-3">
                       <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#38BDF8] flex items-center justify-center">
                         <Smartphone className="w-5 h-5" />
                       </div>
@@ -1694,23 +1719,25 @@ export function RemoteDashboardView({
                           No remote device connected
                         </p>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Connect a WiFiLink Android APK or LAN peer to browse /storage/emulated/0 and transfer files bidirectionally.
+                          Auto-connect a WiFiLink Android APK or LAN peer on the same Wi-Fi to browse /storage/emulated/0.
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setSubTab('devices')}
-                          className="px-3.5 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                          onClick={() => onAutoConnectLan?.({ slotIndex: activeRemoteSlot })}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
                         >
-                          Discover Peers
+                          <Wifi className="w-3.5 h-3.5" />
+                          Auto-Connect LAN
                         </button>
                         <button
                           type="button"
-                          onClick={() => setShowManualModal(true)}
-                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                          onClick={() => setShowQrModal(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg wl-btn-secondary whitespace-nowrap shrink-0"
                         >
-                          Manual IP
+                          <QrCode className="w-3.5 h-3.5" />
+                          Pair QR
                         </button>
                       </div>
                     </div>
@@ -1725,7 +1752,7 @@ export function RemoteDashboardView({
                     <button
                       type="button"
                       onClick={() => onRefreshRemoteFiles(remotePath)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A]"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-secondary"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       Refresh Remote Directory
@@ -1976,7 +2003,7 @@ export function RemoteDashboardView({
               </div>
 
               {/* Pane Footer Summary */}
-              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-[#22304A] bg-slate-50/40 dark:bg-[#0E1525]/40 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <div className="wl-pane-footer">
                 <span>
                   {processedRemoteFiles.length} items · {formatBytes(remoteTotalBytes)}
                 </span>
@@ -1989,7 +2016,7 @@ export function RemoteDashboardView({
                         : '';
                       onRefreshRemoteFiles(parent);
                     }}
-                    className="text-blue-600 dark:text-[#60A5FA] hover:underline font-sans"
+                    className="text-blue-600 dark:text-[#60A5FA] hover:underline font-sans font-medium"
                   >
                     Up One Level
                   </button>
@@ -1997,341 +2024,371 @@ export function RemoteDashboardView({
               </div>
             </section>
           </div>
+
+          <PageStatusBanner
+            headline="Ready to manage your files"
+            description="Select files and use the transfer button to move them between devices."
+            isConnected={isRemoteConnected}
+            isLanReady={hostDiscoverable}
+          />
         </div>
       )}
 
-      {/* Sub-Tab 3: Real-Time Audio & WAV Recorder Studio */}
-      {subTab === 'audio' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-5 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Headphones className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Remote Device Audio Stream
-                </h2>
-              </div>
-              <span className="font-mono text-xs text-slate-400 tabular-nums">
-                {audioState.sampleRateHz} Hz
-              </span>
-            </div>
+      {/* Sub-Tab 3: Real-Time Audio & WAV Recorder Studio (File Manager Style) */}
+      {subTab === 'audio' && (() => {
+        const qAudio = audioSearch.trim().toLowerCase();
+        const filteredRecordings = qAudio
+          ? recordings.filter((r) => r.name.toLowerCase().includes(qAudio))
+          : recordings;
 
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#0E1525] border border-slate-200 dark:border-[#1E293B] space-y-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Bridge Status</span>
-                <span
-                  className={
-                    audioState.enabled
-                      ? 'font-semibold text-emerald-600 dark:text-emerald-400'
-                      : 'text-slate-500'
-                  }
-                >
-                  {isRemoteConnected
-                    ? audioState.enabled
-                      ? `Streaming (${audioState.source === 'MICROPHONE' ? 'Mic' : 'Device Audio'})`
-                      : 'Standby'
-                    : 'Connect a peer to stream remote audio'}
-                </span>
-              </div>
+        return (
+          <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+            <PageHeaderBanner
+              icon={Mic}
+              title="Audio & Recorder"
+              subtitle="Stream real-time device audio & microphone PCM or capture audio clips locally"
+              connectedPeerName={
+                isRemoteConnected && remoteState.status === 'CONNECTED'
+                  ? remoteState.metrics.peerName
+                  : null
+              }
+              connectedPeerPlatform={
+                isRemoteConnected && remoteState.status === 'CONNECTED'
+                  ? remoteState.metrics.peerPlatform
+                  : null
+              }
+              hostDiscoverable={hostDiscoverable}
+              onDeviceCardClick={() =>
+                isRemoteConnected
+                  ? onOpenViewer(false)
+                  : onAutoConnectLan?.({ slotIndex: activeRemoteSlot })
+              }
+            />
 
-              <div className="grid grid-cols-2 gap-2">
-                {(['DEVICE_PLAYBACK', 'MICROPHONE'] as AudioSourceMode[]).map((src) => (
-                  <button
-                    key={src}
-                    type="button"
-                    disabled={!isRemoteConnected}
-                    onClick={() => onToggleRemoteAudio(audioState.enabled, src)}
-                    className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 ${
-                      audioState.source === src
-                        ? 'border-blue-500 bg-blue-50 dark:bg-[#1B2A4A] text-blue-700 dark:text-[#60A5FA]'
-                        : 'border-slate-200 dark:border-[#22304A] text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {src === 'DEVICE_PLAYBACK' ? 'Device Playback' : 'Remote Mic'}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={!isRemoteConnected}
-                  onClick={() => onToggleRemoteAudio(!audioState.enabled, audioState.source)}
-                  className={`flex-1 py-2 px-3 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0 ${
-                    audioState.enabled
-                      ? 'bg-red-600 text-white hover:bg-red-700'
-                      : 'wl-btn-primary'
-                  }`}
-                >
-                  {audioState.enabled ? 'Stop Remote Audio' : 'Listen to Remote Audio'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSetAudioMuted(!audioState.muted)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] whitespace-nowrap shrink-0"
-                >
-                  {audioState.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  {audioState.muted ? 'Muted' : 'Mute'}
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Remote Volume Hardware Keys
-              </p>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    ['VOLUME_DOWN', 'Vol -'],
-                    ['VOLUME_MUTE', 'Mute'],
-                    ['VOLUME_UP', 'Vol +'],
-                  ] as const
-                ).map(([action, label]) => (
-                  <button
-                    key={action}
-                    type="button"
-                    onClick={() => onSendSystemAction(action)}
-                    className="py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </section>
-
-          <section className="lg:col-span-7 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Desktop Audio Recorder & Archive
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Capture clips directly to ~/.wifilink/recordings for playback and mobile sharing
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={onRefreshRecordings}
-                  className="p-2 rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-500 hover:text-slate-900 dark:hover:text-white"
-                  aria-label="Refresh recordings"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
+            {/* Top Action Toolbar */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 {isRecording ? (
                   <button
                     type="button"
                     onClick={stopDesktopRecording}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
                   >
                     <Square className="w-3.5 h-3.5" />
-                    Stop ({Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')})
+                    Stop Recording ({Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')})
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={startDesktopRecording}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
                   >
                     <Mic className="w-3.5 h-3.5" />
                     Record Audio Clip
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  disabled={!isRemoteConnected}
+                  onClick={() => onToggleRemoteAudio(!audioState.enabled, audioState.source)}
+                  className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                    audioState.enabled ? 'bg-red-600 text-white hover:bg-red-700' : 'wl-btn-secondary'
+                  }`}
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  {audioState.enabled ? 'Stop Remote Audio' : 'Listen to Remote Audio'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onSetAudioMuted(!audioState.muted)}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                >
+                  {audioState.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  {audioState.muted ? 'Muted' : 'Mute'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                <span>~/.wifilink/recordings · {audioState.sampleRateHz} Hz</span>
+                <button
+                  type="button"
+                  onClick={onRefreshRecordings}
+                  className="p-2 rounded-lg wl-btn-icon"
+                  aria-label="Refresh recordings"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
 
-            {isRecording && (
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-xs font-mono text-slate-500">
-                  <span>Input Level</span>
-                  <span className="tabular-nums">{Math.round(micLevel * 100)}%</span>
-                </div>
-                <div className="h-2 rounded-full bg-slate-100 dark:bg-[#0B1120] overflow-hidden">
-                  <div
-                    className="h-full bg-[#2B7FFF] transition-all duration-75"
-                    style={{ width: `${Math.round(micLevel * 100)}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {recordError && (
-              <p className="text-xs text-red-600 dark:text-red-400">{recordError}</p>
-            )}
-
-            {recordings.length === 0 ? (
-              <p className="py-8 text-center text-xs text-slate-500">
-                No audio recordings saved yet. Click Record Audio Clip above to save a new recording.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-100 dark:divide-[#22304A] max-h-80 overflow-y-auto">
-                {recordings.map((rec) => (
-                  <div key={rec.name} className="py-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-mono font-medium text-slate-900 dark:text-white truncate">
-                        {rec.name}
-                      </span>
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="font-mono text-slate-400 tabular-nums">
-                          {formatBytes(rec.sizeBytes)}
-                        </span>
-                        <a
-                          href={`/api/audio/recordings/${encodeURIComponent(rec.name)}`}
-                          download={rec.name}
-                          className="text-blue-600 dark:text-[#60A5FA] hover:underline"
-                        >
-                          Save
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteRecording(rec.name)}
-                          className="text-slate-400 hover:text-red-500"
-                          aria-label={`Delete ${rec.name}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch overflow-hidden">
+              {/* Left Pane: Remote Device Audio Stream */}
+              <section className="lg:col-span-5 wl-pane h-full min-h-0">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Headphones className="w-5 h-5 text-blue-600 dark:text-[#38BDF8] shrink-0" />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        Remote Device Audio Stream
+                      </h2>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        PCM {audioState.sampleRateHz} Hz · {isRemoteConnected ? 'Link Active' : 'Offline'}
+                      </p>
                     </div>
-                    <audio
-                      controls
-                      preload="metadata"
-                      src={`/api/audio/recordings/${encodeURIComponent(rec.name)}`}
-                      className="w-full h-8"
-                    />
                   </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
+                  <button
+                    type="button"
+                    disabled={!isRemoteConnected}
+                    onClick={() => onToggleRemoteAudio(!audioState.enabled, audioState.source)}
+                    className="px-3 py-1.5 text-xs rounded-lg wl-btn-contrast disabled:opacity-40 shrink-0"
+                  >
+                    {audioState.enabled ? 'Stop Stream' : 'Start Stream'}
+                  </button>
+                </div>
 
-      {/* Sub-Tab 4: Apps, Screen Time & Device Settings */}
-      {subTab === 'controls' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-6 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <AppWindow className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  App Management & System Keys
-                </h2>
-              </div>
-              {remoteState.status === 'CONNECTED' && remoteState.metrics.activeAppName && (
-                <span className="text-xs font-mono text-emerald-600 dark:text-emerald-400">
-                  Foreground: {remoteState.metrics.activeAppName}
-                </span>
-              )}
-            </div>
+                <div className="p-4 space-y-4 flex-1">
+                  <div className="flex items-center justify-between text-xs pb-3 border-b border-slate-100 dark:border-[#1E293B]">
+                    <span className="text-slate-500 dark:text-slate-400">Bridge Status</span>
+                    <span
+                      className={
+                        audioState.enabled
+                          ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }
+                    >
+                      {isRemoteConnected
+                        ? audioState.enabled
+                          ? `Streaming (${audioState.source === 'MICROPHONE' ? 'Mic' : 'Device Audio'})`
+                          : 'Standby'
+                        : 'Connect a peer to stream remote audio'}
+                    </span>
+                  </div>
 
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={appFilter}
-                onChange={(e) => setAppFilter(e.target.value)}
-                placeholder="Search app name or package ID..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-              />
-            </div>
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Audio Capture Source
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['DEVICE_PLAYBACK', 'MICROPHONE'] as AudioSourceMode[]).map((src) => (
+                        <button
+                          key={src}
+                          type="button"
+                          disabled={!isRemoteConnected}
+                          onClick={() => onToggleRemoteAudio(audioState.enabled, src)}
+                          className={`px-3 py-2 text-xs font-semibold rounded-xl transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                            audioState.source === src ? 'wl-btn-primary' : 'wl-btn-secondary'
+                          }`}
+                        >
+                          {src === 'DEVICE_PLAYBACK' ? 'Device Playback' : 'Remote Mic'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-            <div className="divide-y divide-slate-100 dark:divide-[#22304A] max-h-72 overflow-y-auto">
-              {filteredApps.map((app) => (
-                <div key={app.packageName} className="py-2.5 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                      {app.appName}
-                    </p>
-                    <p className="text-xs font-mono text-slate-500 truncate">
-                      {app.packageName} · {app.dailyMinutesUsed}m today
-                    </p>
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-[#1E293B]">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Remote Hardware Volume Keys
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          ['VOLUME_DOWN', 'Vol -'],
+                          ['VOLUME_MUTE', 'Mute'],
+                          ['VOLUME_UP', 'Vol +'],
+                        ] as const
+                      ).map(([action, label]) => (
+                        <button
+                          key={action}
+                          type="button"
+                          onClick={() => onSendSystemAction(action)}
+                          className="py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="wl-pane-footer">
+                  <span>{audioState.muted ? 'Output Muted' : 'Output Active'}</span>
+                  <span>{audioState.sampleRateHz} Hz · WireProtocol Audio</span>
+                </div>
+              </section>
+
+              {/* Right Pane: Desktop Audio Recorder & Archive */}
+              <section className="lg:col-span-7 wl-pane h-full min-h-0">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Mic className="w-5 h-5 text-blue-600 dark:text-[#38BDF8] shrink-0" />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        Desktop Audio Archive
+                      </h2>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                        ~/.wifilink/recordings
+                      </p>
+                    </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() =>
-                        onSendControl({ type: 'launch_app_request', packageName: app.packageName })
-                      }
-                      className="px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-[#22304A] whitespace-nowrap shrink-0"
+                      onClick={onRefreshRecordings}
+                      className="p-2 rounded-lg wl-btn-icon"
+                      aria-label="Refresh recordings"
                     >
-                      Launch
+                      <RefreshCw className="w-3.5 h-3.5" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleBlockedPkg(app.packageName)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap shrink-0 ${
-                        blockedPkgs.includes(app.packageName)
-                          ? 'bg-red-600 text-white'
-                          : 'border border-slate-200 dark:border-[#22304A] text-slate-500'
-                      }`}
-                    >
-                      {blockedPkgs.includes(app.packageName) ? 'Blocked' : 'Block'}
-                    </button>
+                    {isRecording ? (
+                      <button
+                        type="button"
+                        onClick={stopDesktopRecording}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        Stop
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={startDesktopRecording}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg wl-btn-contrast whitespace-nowrap shrink-0"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        New Clip
+                      </button>
+                    )}
                   </div>
                 </div>
-              ))}
+
+                <div className="wl-pane-toolbar">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={audioSearch}
+                      onChange={(e) => setAudioSearch(e.target.value)}
+                      placeholder="Search saved audio clips..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto">
+                  {isRecording && (
+                    <div className="p-3.5 border-b border-slate-200/70 dark:border-[#1E293B] space-y-1.5">
+                      <div className="flex justify-between text-xs font-mono text-slate-500">
+                        <span>Capturing Live Microphone Input</span>
+                        <span className="tabular-nums">{Math.round(micLevel * 100)}%</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-slate-100 dark:bg-[#0B1120] overflow-hidden">
+                        <div
+                          className="h-full bg-[#2B7FFF] transition-all duration-75"
+                          style={{ width: `${Math.round(micLevel * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {recordError && (
+                    <p className="px-4 py-2 text-xs text-red-600 dark:text-red-400">{recordError}</p>
+                  )}
+
+                  {filteredRecordings.length === 0 ? (
+                    <p className="py-14 px-6 text-center text-xs text-slate-500">
+                      {recordings.length === 0
+                        ? 'No audio recordings saved yet. Click Record Audio Clip to save a recording.'
+                        : 'No matching recordings found.'}
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-[#1E293B]">
+                      {filteredRecordings.map((rec) => (
+                        <div key={rec.name} className="px-4 py-3 space-y-2 hover:bg-slate-50 dark:hover:bg-[#19243C]/60">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-mono font-medium text-slate-900 dark:text-white truncate">
+                              {rec.name}
+                            </span>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="font-mono text-slate-400 tabular-nums">
+                                {formatBytes(rec.sizeBytes)}
+                              </span>
+                              <a
+                                href={`/api/audio/recordings/${encodeURIComponent(rec.name)}`}
+                                download={rec.name}
+                                className="p-1 rounded text-slate-400 hover:text-emerald-500"
+                                aria-label={`Download ${rec.name}`}
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteRecording(rec.name)}
+                                className="p-1 rounded text-slate-400 hover:text-red-500"
+                                aria-label={`Delete ${rec.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={`/api/audio/recordings/${encodeURIComponent(rec.name)}`}
+                            className="w-full h-8"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="wl-pane-footer">
+                  <span>{filteredRecordings.length} clip(s)</span>
+                  <span>WAV / WebM Archive</span>
+                </div>
+              </section>
             </div>
 
-            <div className="pt-3 border-t border-slate-100 dark:border-[#22304A] flex flex-wrap gap-2">
-              {(
-                [
-                  'BACK',
-                  'HOME',
-                  'RECENTS',
-                  'NOTIFICATIONS',
-                  'POWER_DIALOG',
-                  'VOLUME_UP',
-                  'VOLUME_DOWN',
-                  'LOCK_SCREEN',
-                ] as SystemActionType[]
-              ).map((action) => (
-                <button
-                  key={action}
-                  type="button"
-                  onClick={() => onSendSystemAction(action)}
-                  className="px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#22304A] hover:bg-slate-50 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
-                >
-                  {action}
-                </button>
-              ))}
-            </div>
-          </section>
+            <PageStatusBanner
+              headline="Ready to capture or stream remote audio."
+              description="Audio clips save locally to ~/.wifilink/recordings and stream at 48 kHz."
+              isConnected={isRemoteConnected}
+              isLanReady={hostDiscoverable}
+            />
+          </div>
+        );
+      })()}
 
-          <section className="lg:col-span-6 space-y-6">
-            <div className="bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Screen Time Policy
-                </h2>
-              </div>
+      {/* Sub-Tab 4: Apps, Screen Time & Device Settings (File Manager Style) */}
+      {subTab === 'controls' && (
+        <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+          <PageHeaderBanner
+            icon={LayoutGrid}
+            title="Apps, Screen Time & Settings"
+            subtitle="Launch Android apps, enforce downtime blocklists, and manage auto-connect preferences"
+            connectedPeerName={
+              isRemoteConnected && remoteState.status === 'CONNECTED'
+                ? remoteState.metrics.peerName
+                : null
+            }
+            connectedPeerPlatform={
+              isRemoteConnected && remoteState.status === 'CONNECTED'
+                ? remoteState.metrics.peerPlatform
+                : null
+            }
+            hostDiscoverable={hostDiscoverable}
+            onDeviceCardClick={() =>
+              isRemoteConnected
+                ? onOpenViewer(false)
+                : onAutoConnectLan?.({ slotIndex: activeRemoteSlot })
+            }
+          />
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="space-y-1 text-xs">
-                  <span className="text-slate-500 dark:text-slate-400">Daily Limit (Minutes)</span>
-                  <input
-                    type="number"
-                    min={15}
-                    max={720}
-                    value={dailyLimit}
-                    onChange={(e) => setDailyLimit(Number(e.target.value))}
-                    className="w-full px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-                  />
-                </label>
-
-                <label className="flex items-center justify-between p-3 rounded-lg border border-slate-200 dark:border-[#22304A] text-xs">
-                  <span className="font-medium">Downtime Enforcement</span>
-                  <input
-                    type="checkbox"
-                    checked={downtime}
-                    onChange={(e) => setDowntime(e.target.checked)}
-                    className="w-4 h-4 accent-blue-600"
-                  />
-                </label>
-              </div>
-
+          {/* Top Action Toolbar */}
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
@@ -2341,251 +2398,588 @@ export function RemoteDashboardView({
                     blockedPackages: blockedPkgs,
                   })
                 }
-                className="px-4 py-2 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
               >
-                Save & Push Policy
+                <Clock className="w-3.5 h-3.5" />
+                Save &amp; Push Policy
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ deviceName: deviceNameDraft })}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+              >
+                <Pencil className="w-3.5 h-3.5 text-slate-400" />
+                Rename Device
               </button>
             </div>
 
-            <div className="bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2">
-                <Settings className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Device, Stream & Auto-Connect Settings
-                </h2>
+            <div className="flex items-center gap-2 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>
+                {filteredApps.length} apps · {blockedPkgs.length} blocked
+              </span>
+              {remoteState.status === 'CONNECTED' && remoteState.metrics.activeAppName && (
+                <span>· Active: {remoteState.metrics.activeAppName}</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch overflow-hidden">
+            {/* Left Pane: App Management & System Keys */}
+            <section className="lg:col-span-6 wl-pane h-full min-h-0">
+              <div className="wl-pane-header">
+                <div className="flex items-center gap-3 min-w-0">
+                  <AppWindow className="w-5 h-5 text-blue-600 dark:text-[#38BDF8] shrink-0" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                      Installed Apps &amp; System Keys
+                    </h2>
+                    <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                      {remoteState.status === 'CONNECTED' && remoteState.metrics.activeAppName
+                        ? `Foreground: ${remoteState.metrics.activeAppName}`
+                        : 'Remote Launcher & Blocklist'}
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div className="space-y-3 text-xs">
-                <div className="flex items-center gap-2">
+              <div className="wl-pane-toolbar">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    value={deviceNameDraft}
-                    onChange={(e) => setDeviceNameDraft(e.target.value)}
-                    className="flex-1 px-3 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
+                    value={appFilter}
+                    onChange={(e) => setAppFilter(e.target.value)}
+                    placeholder="Search app name or package ID..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
                   />
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-[#22304A] text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/60 dark:bg-[#0E1525]/60">
+                      <th className="py-2.5 pl-4 pr-2">Application</th>
+                      <th className="py-2.5 px-2">Today</th>
+                      <th className="py-2.5 pr-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-xs">
+                    {filteredApps.map((app) => (
+                      <tr key={app.packageName} className="hover:bg-slate-50 dark:hover:bg-[#19243C]/60">
+                        <td className="py-2.5 pl-4 pr-2 max-w-[200px]">
+                          <p className="font-medium text-slate-900 dark:text-white truncate">{app.appName}</p>
+                          <p className="font-mono text-[11px] text-slate-500 truncate">{app.packageName}</p>
+                        </td>
+                        <td className="py-2.5 px-2 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {app.dailyMinutesUsed}m
+                        </td>
+                        <td className="py-2.5 pr-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSendControl({ type: 'launch_app_request', packageName: app.packageName })
+                              }
+                              className="px-2.5 py-1 text-xs font-semibold rounded-lg wl-btn-secondary whitespace-nowrap shrink-0"
+                            >
+                              Launch
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleBlockedPkg(app.packageName)}
+                              className={`px-2.5 py-1 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 ${
+                                blockedPkgs.includes(app.packageName)
+                                  ? 'bg-red-600 text-white hover:bg-red-700'
+                                  : 'wl-btn-secondary text-slate-500'
+                              }`}
+                            >
+                              {blockedPkgs.includes(app.packageName) ? 'Blocked' : 'Block'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="p-3 border-t border-slate-200/70 dark:border-[#1E293B] flex flex-wrap gap-1.5">
+                {(
+                  [
+                    'BACK',
+                    'HOME',
+                    'RECENTS',
+                    'NOTIFICATIONS',
+                    'POWER_DIALOG',
+                    'VOLUME_UP',
+                    'VOLUME_DOWN',
+                    'LOCK_SCREEN',
+                  ] as SystemActionType[]
+                ).map((action) => (
+                  <button
+                    key={action}
+                    type="button"
+                    onClick={() => onSendSystemAction(action)}
+                    className="px-2.5 py-1.5 text-[11px] font-mono rounded-lg wl-btn-icon whitespace-nowrap shrink-0"
+                  >
+                    {action}
+                  </button>
+                ))}
+              </div>
+
+              <div className="wl-pane-footer">
+                <span>{filteredApps.length} packages</span>
+                <span>{blockedPkgs.length} restricted</span>
+              </div>
+            </section>
+
+            {/* Right Column: Screen Time & Connection Preferences Panes */}
+            <section className="lg:col-span-6 h-full min-h-0 flex flex-col gap-3 overflow-y-auto">
+              <div className="wl-pane">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3">
+                    <Clock className="w-5 h-5 text-blue-600 dark:text-[#38BDF8]" />
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Screen Time Policy
+                    </h2>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => onUpdatePreferences({ deviceName: deviceNameDraft })}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] whitespace-nowrap shrink-0"
+                    onClick={() =>
+                      onSaveScreenTime({
+                        dailyLimitMinutes: dailyLimit,
+                        downtimeEnabled: downtime,
+                        blockedPackages: blockedPkgs,
+                      })
+                    }
+                    className="px-3 py-1.5 text-xs rounded-lg wl-btn-contrast shrink-0"
                   >
-                    Rename
+                    Save Policy
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <span className="text-slate-500">Default Trust Window</span>
-                    <select
-                      value={preferences.defaultTrustDuration}
-                      onChange={(e) =>
-                        onUpdatePreferences({
-                          defaultTrustDuration: e.target.value as TrustDurationKey,
-                        })
-                      }
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-                    >
-                      <option value="ONE_HOUR">1 Hour</option>
-                      <option value="TWENTY_FOUR_HOURS">24 Hours</option>
-                      <option value="SEVEN_DAYS">7 Days</option>
-                      <option value="UNTIL_REVOKED">Infinite (Until Revoked)</option>
-                    </select>
-                  </label>
-
-                  <label className="space-y-1">
-                    <span className="text-slate-500">Stream Quality Preset</span>
-                    <select
-                      value={preferences.streamQualityPreset}
-                      onChange={(e) =>
-                        onUpdatePreferences({
-                          streamQualityPreset: e.target.value as StreamQualityPreset,
-                        })
-                      }
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-                    >
-                      <option value="AUTO_ADAPTIVE">Auto Adaptive</option>
-                      <option value="LOW_LATENCY_720P">Low Latency (720p)</option>
-                      <option value="CRISP_1080P">Crisp Detail (1080p)</option>
-                    </select>
-                  </label>
-
-                  <label className="space-y-1">
-                    <span className="text-slate-500">Default Touch Mode</span>
-                    <select
-                      value={preferences.defaultTouchMode}
-                      onChange={(e) =>
-                        onUpdatePreferences({
-                          defaultTouchMode: e.target.value as TouchControlMode,
-                        })
-                      }
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-                    >
-                      <option value="DIRECT_TOUCH">Direct Touch</option>
-                      <option value="TRACKPAD_CURSOR">Trackpad</option>
-                    </select>
-                  </label>
-
-                  <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A] self-end">
-                    <span>Auto-Reconnect Trusted</span>
+                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <label className="space-y-1.5">
+                    <span className="text-slate-500 dark:text-slate-400 font-medium">Daily Limit (Minutes)</span>
                     <input
-                      type="checkbox"
-                      checked={preferences.autoReconnectTrusted}
-                      onChange={(e) =>
-                        onUpdatePreferences({ autoReconnectTrusted: e.target.checked })
-                      }
-                      className="w-4 h-4 accent-blue-600"
+                      type="number"
+                      min={15}
+                      max={720}
+                      value={dailyLimit}
+                      onChange={(e) => setDailyLimit(Number(e.target.value))}
+                      className="w-full px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
                     />
                   </label>
 
-                  <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A]">
-                    <span>Auto-Host on Wi-Fi / LAN</span>
+                  <label className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] self-end">
+                    <span className="font-medium text-slate-700 dark:text-slate-200">Downtime Enforcement</span>
                     <input
                       type="checkbox"
-                      checked={preferences.autoHostOnLan}
-                      onChange={(e) =>
-                        onUpdatePreferences({ autoHostOnLan: e.target.checked })
-                      }
-                      className="w-4 h-4 accent-blue-600"
-                    />
-                  </label>
-
-                  <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A]">
-                    <span>Same-LAN Auto-Approve</span>
-                    <input
-                      type="checkbox"
-                      checked={preferences.autoApproveSameLan}
-                      onChange={(e) =>
-                        onUpdatePreferences({ autoApproveSameLan: e.target.checked })
-                      }
+                      checked={downtime}
+                      onChange={(e) => setDowntime(e.target.checked)}
                       className="w-4 h-4 accent-blue-600"
                     />
                   </label>
                 </div>
+
+                <div className="wl-pane-footer">
+                  <span>Limit {dailyLimit}m / day</span>
+                  <span>Downtime {downtime ? 'ON' : 'OFF'}</span>
+                </div>
               </div>
-            </div>
-          </section>
+
+              <div className="wl-pane">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3">
+                    <Settings className="w-5 h-5 text-blue-600 dark:text-[#38BDF8]" />
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Device, Stream &amp; Auto-Connect Settings
+                    </h2>
+                  </div>
+                </div>
+
+                <div className="p-4 space-y-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={deviceNameDraft}
+                      onChange={(e) => setDeviceNameDraft(e.target.value)}
+                      className="flex-1 px-3 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePreferences({ deviceName: deviceNameDraft })}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                    >
+                      Rename
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Default Trust Window</span>
+                      <select
+                        value={preferences.defaultTrustDuration}
+                        onChange={(e) =>
+                          onUpdatePreferences({
+                            defaultTrustDuration: e.target.value as TrustDurationKey,
+                          })
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white"
+                      >
+                        <option value="ONE_HOUR">1 Hour</option>
+                        <option value="TWENTY_FOUR_HOURS">24 Hours</option>
+                        <option value="SEVEN_DAYS">7 Days</option>
+                        <option value="UNTIL_REVOKED">Infinite (Until Revoked)</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Stream Quality Preset</span>
+                      <select
+                        value={preferences.streamQualityPreset}
+                        onChange={(e) =>
+                          onUpdatePreferences({
+                            streamQualityPreset: e.target.value as StreamQualityPreset,
+                          })
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white"
+                      >
+                        <option value="AUTO_ADAPTIVE">Auto Adaptive</option>
+                        <option value="LOW_LATENCY_720P">Low Latency (720p)</option>
+                        <option value="CRISP_1080P">Crisp Detail (1080p)</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Default Touch Mode</span>
+                      <select
+                        value={preferences.defaultTouchMode}
+                        onChange={(e) =>
+                          onUpdatePreferences({
+                            defaultTouchMode: e.target.value as TouchControlMode,
+                          })
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white"
+                      >
+                        <option value="DIRECT_TOUCH">Direct Touch</option>
+                        <option value="TRACKPAD_CURSOR">Trackpad</option>
+                      </select>
+                    </label>
+
+                    <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] self-end">
+                      <span>Auto-Reconnect Trusted</span>
+                      <input
+                        type="checkbox"
+                        checked={preferences.autoReconnectTrusted}
+                        onChange={(e) =>
+                          onUpdatePreferences({ autoReconnectTrusted: e.target.checked })
+                        }
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525]">
+                      <span>Auto-Host on Wi-Fi / LAN</span>
+                      <input
+                        type="checkbox"
+                        checked={preferences.autoHostOnLan}
+                        onChange={(e) =>
+                          onUpdatePreferences({ autoHostOnLan: e.target.checked })
+                        }
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525]">
+                      <span>Same-LAN Auto-Approve</span>
+                      <input
+                        type="checkbox"
+                        checked={preferences.autoApproveSameLan}
+                        onChange={(e) =>
+                          onUpdatePreferences({ autoApproveSameLan: e.target.checked })
+                        }
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <PageStatusBanner
+            headline="Ready to synchronize app policies and stream controls."
+            description="Policy changes apply immediately across paired WireProtocol peers."
+            isConnected={isRemoteConnected}
+            isLanReady={hostDiscoverable}
+          />
         </div>
       )}
 
-      {/* Sub-Tab 5: Trusted Devices & Connection History */}
-      {subTab === 'trusted' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-6 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-[#22304A] flex items-center gap-2">
-              <Shield className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Trusted Devices ({trustedPeers.length})
-              </h2>
-            </div>
-            {trustedPeers.length === 0 ? (
-              <p className="p-8 text-center text-xs text-slate-500">
-                No trusted peers saved yet. Pairing with a peer stores its ECDSA fingerprint here.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-100 dark:divide-[#22304A]">
-                {trustedPeers.map((peer) => {
-                  const expired = peer.expiresAtMs !== null && Date.now() >= peer.expiresAtMs;
-                  const statusText = peer.isRevoked
-                    ? 'Revoked'
-                    : expired
-                    ? 'Expired'
-                    : 'Trusted Active';
-                  return (
-                    <div key={peer.peerId} className="p-4 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                            {peer.deviceName}
-                          </p>
-                          <p className="text-xs font-mono text-slate-500 truncate">
-                            {peer.platform} · {peer.host}:{peer.port} · {statusText}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => onRevokePeer(peer.peerId)}
-                            className="px-2.5 py-1 text-xs rounded border border-slate-200 dark:border-[#22304A] text-amber-600 whitespace-nowrap shrink-0"
-                          >
-                            Revoke
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteTrustedPeer(peer.peerId)}
-                            className="p-1 text-slate-400 hover:text-red-500"
-                            aria-label="Delete peer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-mono text-slate-400 truncate max-w-[220px]">
-                          FP: {peer.fingerprint}
-                        </span>
-                        <select
-                          value={peer.durationKey}
-                          onChange={(e) =>
-                            onUpdatePeerDuration(peer.peerId, e.target.value as TrustDurationKey)
-                          }
-                          className="px-2 py-1 rounded border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-                        >
-                          <option value="ONE_HOUR">1 Hour</option>
-                          <option value="TWENTY_FOUR_HOURS">24 Hours</option>
-                          <option value="SEVEN_DAYS">7 Days</option>
-                          <option value="UNTIL_REVOKED">Until Revoked</option>
-                        </select>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+      {/* Sub-Tab 5: Trusted Devices & Connection History (File Manager Dual-Pane Style) */}
+      {subTab === 'trusted' && (() => {
+        const qTrusted = trustedSearch.trim().toLowerCase();
+        const visibleTrusted = qTrusted
+          ? trustedPeers.filter(
+              (p) =>
+                p.deviceName.toLowerCase().includes(qTrusted) ||
+                p.host.toLowerCase().includes(qTrusted) ||
+                p.fingerprint.toLowerCase().includes(qTrusted)
+            )
+          : trustedPeers;
+        const visibleHistory = qTrusted
+          ? connectionHistory.filter(
+              (h) =>
+                h.peerName.toLowerCase().includes(qTrusted) ||
+                h.host.toLowerCase().includes(qTrusted) ||
+                h.outcome.toLowerCase().includes(qTrusted)
+            )
+          : connectionHistory;
 
-          <section className="lg:col-span-6 bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <History className="w-4 h-4 text-slate-500" />
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Connection History ({connectionHistory.length})
-                </h2>
-              </div>
-              {connectionHistory.length > 0 && (
+        return (
+          <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+            <PageHeaderBanner
+              icon={Shield}
+              title="Trusted & History"
+              subtitle="Review ECDSA P-256 certificate fingerprints, trust windows, and LAN connection logs"
+              connectedPeerName={
+                isRemoteConnected && remoteState.status === 'CONNECTED'
+                  ? remoteState.metrics.peerName
+                  : null
+              }
+              connectedPeerPlatform={
+                isRemoteConnected && remoteState.status === 'CONNECTED'
+                  ? remoteState.metrics.peerPlatform
+                  : null
+              }
+              hostDiscoverable={hostDiscoverable}
+              onDeviceCardClick={() =>
+                isRemoteConnected
+                  ? onOpenViewer(false)
+                  : onAutoConnectLan?.({ slotIndex: activeRemoteSlot })
+              }
+            />
+
+            {/* Top Action Toolbar */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {onAutoConnectLan && (
+                  <button
+                    type="button"
+                    disabled={lanScanning}
+                    onClick={() => onAutoConnectLan({ slotIndex: activeRemoteSlot })}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Wifi className="w-3.5 h-3.5" />
+                    Auto-Connect LAN
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onClearConnectionHistory}
-                  className="text-xs text-slate-500 hover:text-red-500 whitespace-nowrap shrink-0"
+                  onClick={() => setShowQrModal(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                 >
-                  Clear
+                  <QrCode className="w-3.5 h-3.5 text-slate-400" />
+                  Add Trusted QR Peer
                 </button>
-              )}
+                {connectionHistory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearConnectionHistory}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary text-red-600 dark:text-red-400 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear History
+                  </button>
+                )}
+              </div>
+
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                {trustedPeers.length} trusted · {connectionHistory.length} sessions
+              </span>
             </div>
-            {connectionHistory.length === 0 ? (
-              <p className="p-8 text-center text-xs text-slate-500">
-                Completed Host & Controller sessions will appear here.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-100 dark:divide-[#22304A] max-h-96 overflow-y-auto">
-                {connectionHistory.map((item) => (
-                  <div key={item.id} className="p-4 flex items-center justify-between gap-3 text-xs">
+
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch overflow-hidden">
+              {/* Left Pane: Trusted Devices */}
+              <section className="lg:col-span-6 wl-pane h-full min-h-0">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Shield className="w-5 h-5 text-blue-600 dark:text-[#38BDF8] shrink-0" />
                     <div className="min-w-0">
-                      <p className="font-medium text-slate-900 dark:text-white truncate">
-                        {item.peerName} · {item.sessionRole}
-                      </p>
-                      <p className="text-slate-500 font-mono">
-                        {item.host}:{item.port} · {item.outcome}
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        Trusted Certificates ({visibleTrusted.length})
+                      </h2>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                        ECDSA P-256 SHA-256 Fingerprints
                       </p>
                     </div>
-                    <span className="font-mono text-slate-400 tabular-nums shrink-0">
-                      {formatClockTime(item.startedAtMs)}
-                    </span>
                   </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
+                </div>
+
+                <div className="wl-pane-toolbar">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={trustedSearch}
+                      onChange={(e) => setTrustedSearch(e.target.value)}
+                      placeholder="Filter trusted peers or history..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto">
+                  {visibleTrusted.length === 0 ? (
+                    <p className="py-16 px-6 text-center text-xs text-slate-500">
+                      No trusted peers saved yet. Pairing with a peer stores its ECDSA fingerprint here.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-[#1E293B]">
+                      {visibleTrusted.map((peer) => {
+                        const expired = peer.expiresAtMs !== null && Date.now() >= peer.expiresAtMs;
+                        const statusText = peer.isRevoked
+                          ? 'Revoked'
+                          : expired
+                          ? 'Expired'
+                          : 'Trusted Active';
+                        return (
+                          <div key={peer.peerId} className="p-4 space-y-2 hover:bg-slate-50 dark:hover:bg-[#19243C]/60">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                                  {peer.deviceName}
+                                </p>
+                                <p className="text-xs font-mono text-slate-500 truncate">
+                                  {peer.platform} · {peer.host}:{peer.port} · {statusText}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => onRevokePeer(peer.peerId)}
+                                  className="px-2.5 py-1 text-xs font-semibold rounded-lg wl-btn-secondary text-amber-600 dark:text-amber-400 whitespace-nowrap shrink-0"
+                                >
+                                  Revoke
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteTrustedPeer(peer.peerId)}
+                                  className="p-1.5 rounded-lg text-slate-400 hover:text-red-500"
+                                  aria-label="Delete peer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-mono text-slate-400 truncate max-w-[220px]">
+                                FP: {peer.fingerprint}
+                              </span>
+                              <select
+                                value={peer.durationKey}
+                                onChange={(e) =>
+                                  onUpdatePeerDuration(peer.peerId, e.target.value as TrustDurationKey)
+                                }
+                                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
+                              >
+                                <option value="ONE_HOUR">1 Hour</option>
+                                <option value="TWENTY_FOUR_HOURS">24 Hours</option>
+                                <option value="SEVEN_DAYS">7 Days</option>
+                                <option value="UNTIL_REVOKED">Until Revoked</option>
+                              </select>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="wl-pane-footer">
+                  <span>{visibleTrusted.length} certificate(s)</span>
+                  <span>Mutual TLS Trust Store</span>
+                </div>
+              </section>
+
+              {/* Right Pane: Connection History */}
+              <section className="lg:col-span-6 wl-pane h-full min-h-0">
+                <div className="wl-pane-header">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <History className="w-5 h-5 text-slate-500 dark:text-slate-300 shrink-0" />
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        Connection History ({visibleHistory.length})
+                      </h2>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                        Host &amp; Controller Session Ledger
+                      </p>
+                    </div>
+                  </div>
+                  {connectionHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearConnectionHistory}
+                      className="px-3 py-1.5 text-xs rounded-lg wl-btn-contrast shrink-0"
+                    >
+                      Clear Ledger
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto">
+                  {visibleHistory.length === 0 ? (
+                    <p className="py-16 px-6 text-center text-xs text-slate-500">
+                      Completed Host &amp; Controller sessions will appear here.
+                    </p>
+                  ) : (
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-[#22304A] text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/60 dark:bg-[#0E1525]/60">
+                          <th className="py-2.5 pl-4 pr-2">Peer &amp; Role</th>
+                          <th className="py-2.5 px-2">Endpoint / Outcome</th>
+                          <th className="py-2.5 pr-4 text-right">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-xs">
+                        {visibleHistory.map((item) => (
+                          <tr key={item.id} className="hover:bg-slate-50 dark:hover:bg-[#19243C]/60">
+                            <td className="py-2.5 pl-4 pr-2">
+                              <p className="font-medium text-slate-900 dark:text-white truncate">{item.peerName}</p>
+                              <p className="font-mono text-[11px] text-slate-500">{item.sessionRole}</p>
+                            </td>
+                            <td className="py-2.5 px-2 font-mono text-slate-500 dark:text-slate-400">
+                              <p className="truncate">{item.host}:{item.port}</p>
+                              <p className="text-[11px] truncate">{item.outcome}</p>
+                            </td>
+                            <td className="py-2.5 pr-4 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                              {formatClockTime(item.startedAtMs)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="wl-pane-footer">
+                  <span>{visibleHistory.length} recorded session(s)</span>
+                  <span>Local Store</span>
+                </div>
+              </section>
+            </div>
+
+            <PageStatusBanner
+              headline="Mutual TLS certificate pinning active."
+              description="Revoke or adjust trust windows at any time without restarting Host Mode."
+              isConnected={isRemoteConnected}
+              isLanReady={hostDiscoverable}
+            />
+          </div>
+        );
+      })()}
 
       {/* Full Packet Logs Modal with Filter, Search, Export & Clear */}
       {showFullLogsModal && (
@@ -2595,13 +2989,13 @@ export function RemoteDashboardView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl overflow-hidden"
+            className="w-full max-w-2xl wl-pane shadow-2xl"
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#22304A] flex flex-wrap items-center justify-between gap-2">
+            <div className="wl-pane-header flex-wrap">
               <div className="flex items-center gap-2">
                 <Activity className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Full WireProtocol & UDP 47899 Packet Stream (0x574C)
+                  Full WireProtocol &amp; UDP 47899 Packet Stream (0x574C)
                 </h3>
               </div>
               <div className="flex items-center gap-2">
@@ -2619,7 +3013,7 @@ export function RemoteDashboardView({
                     URL.revokeObjectURL(url);
                   }}
                   disabled={protocolLogs.length === 0}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1B263B] disabled:opacity-40"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg wl-btn-secondary disabled:opacity-40"
                 >
                   <Download className="w-3.5 h-3.5" />
                   Export JSON
@@ -2628,18 +3022,23 @@ export function RemoteDashboardView({
                   type="button"
                   onClick={onClearProtocolLogs}
                   disabled={protocolLogs.length === 0}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] text-red-600 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-40"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg wl-btn-secondary text-red-600 dark:text-red-400 disabled:opacity-40"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Clear
                 </button>
-                <button type="button" onClick={() => setShowFullLogsModal(false)}>
-                  <X className="w-4 h-4 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() => setShowFullLogsModal(false)}
+                  className="p-1.5 rounded-lg wl-btn-icon"
+                  aria-label="Close packet logs"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            <div className="px-4 py-2.5 border-b border-slate-200/70 dark:border-[#1E293B] flex flex-wrap items-center gap-2 bg-slate-50/50 dark:bg-[#0E1525]/50">
+            <div className="wl-pane-toolbar">
               <div className="flex items-center gap-1">
                 {(['ALL', 'TLS_WIRE', 'WS_RELAY', 'UDP_LAN'] as const).map((ch) => (
                   <button
@@ -2647,9 +3046,7 @@ export function RemoteDashboardView({
                     type="button"
                     onClick={() => setLogChannelFilter(ch)}
                     className={`px-2.5 py-1 text-[11px] font-mono rounded-md ${
-                      logChannelFilter === ch
-                        ? 'wl-btn-primary'
-                        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-[#1B263B]'
+                      logChannelFilter === ch ? 'wl-btn-primary' : 'wl-btn-icon'
                     }`}
                   >
                     {ch}
@@ -2661,7 +3058,7 @@ export function RemoteDashboardView({
                 value={logSearchQuery}
                 onChange={(e) => setLogSearchQuery(e.target.value)}
                 placeholder="Filter type or summary..."
-                className="flex-1 min-w-[160px] px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
+                className="flex-1 min-w-[160px] px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white"
               />
             </div>
 
@@ -2710,176 +3107,7 @@ export function RemoteDashboardView({
         </div>
       )}
 
-      {/* Manual Connect Modal matching reference UI */}
-      {showManualModal && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setShowManualModal(false)}
-        >
-          <form
-            onSubmit={handleManualSubmit}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-2xl shadow-2xl p-6 space-y-4"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Link2 className="w-5 h-5 text-blue-600 dark:text-[#38BDF8]" />
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Manual LAN Connect
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowManualModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1B253B]"
-                aria-label="Close Manual LAN Connect"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <label className="col-span-2 space-y-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400 font-medium">
-                  Device IP / Host
-                </span>
-                <input
-                  type="text"
-                  value={manualHost}
-                  onChange={(e) => {
-                    setManualHost(e.target.value);
-                    setManualProbeResult(null);
-                  }}
-                  placeholder="192.168.1.1"
-                  required
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
-                />
-              </label>
-              <label className="space-y-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400 font-medium">Port</span>
-                <input
-                  type="number"
-                  value={manualPort}
-                  onChange={(e) => {
-                    setManualPort(e.target.value);
-                    setManualProbeResult(null);
-                  }}
-                  required
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <button
-                type="button"
-                disabled={probingManual || !manualHost.trim()}
-                onClick={async () => {
-                  setProbingManual(true);
-                  try {
-                    const res = await onProbePeer(manualHost.trim(), Number(manualPort) || 49152);
-                    setManualProbeResult(res);
-                  } finally {
-                    setProbingManual(false);
-                  }
-                }}
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0E1525] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B263B] disabled:opacity-40 whitespace-nowrap shrink-0"
-              >
-                <Activity className="w-3.5 h-3.5 text-blue-600 dark:text-[#38BDF8]" />
-                {probingManual ? 'Probing Port…' : 'Test Reachability'}
-              </button>
-
-              {manualProbeResult && (
-                <span
-                  className={`inline-flex items-center gap-1.5 font-medium truncate ${
-                    manualProbeResult.reachable
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-red-500 dark:text-red-400'
-                  }`}
-                >
-                  {manualProbeResult.reachable ? (
-                    <>
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>Device is reachable · {manualProbeResult.rttMs ?? 0} ms</span>
-                    </>
-                  ) : (
-                    <>
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{manualProbeResult.error || 'Unreachable'}</span>
-                    </>
-                  )}
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400 font-medium">
-                  6-Digit PIN (Optional)
-                </span>
-                <input
-                  type="text"
-                  value={manualPin}
-                  onChange={(e) => setManualPin(e.target.value)}
-                  maxLength={6}
-                  placeholder="If untrusted"
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
-                />
-              </label>
-              <label className="space-y-1.5 text-xs">
-                <span className="text-slate-500 dark:text-slate-400 font-medium">
-                  Trust Duration
-                </span>
-                <select
-                  value={trustDuration}
-                  onChange={(e) => setTrustDuration(e.target.value as TrustDurationKey)}
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
-                >
-                  <option value="ONE_HOUR">1 Hour</option>
-                  <option value="TWENTY_FOUR_HOURS">24 Hours</option>
-                  <option value="SEVEN_DAYS">7 Days</option>
-                  <option value="UNTIL_REVOKED">Until Revoked</option>
-                </select>
-              </label>
-            </div>
-
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 py-2.5 text-sm font-semibold rounded-xl wl-btn-primary"
-            >
-              <Link2 className="w-4 h-4" />
-              Connect via TLS WiFiProtocol
-            </button>
-
-            <div className="flex items-center gap-3">
-              <div className="flex-1 h-px bg-slate-200 dark:bg-[#22304A]" />
-              <span className="text-xs text-slate-400">or</span>
-              <div className="flex-1 h-px bg-slate-200 dark:bg-[#22304A]" />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span className="flex items-center gap-2 min-w-0">
-                <Info className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>Make sure both devices are on the same Wi-Fi, Hotspot, or LAN.</span>
-              </span>
-              {onAutoConnectLan && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowManualModal(false);
-                    onAutoConnectLan();
-                  }}
-                  className="text-xs font-semibold text-blue-600 dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
-                >
-                  Auto-Connect
-                </button>
-              )}
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* QR URI Paste Modal */}
+      {/* QR Code & URI Pairing Modal */}
       {showQrModal && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4"
@@ -2888,25 +3116,133 @@ export function RemoteDashboardView({
           <form
             onSubmit={handleQrSubmit}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-6 space-y-4"
+            className="w-full max-w-md bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-3.5"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Pair via wifilink://pair URI
-              </h3>
-              <button type="button" onClick={() => setShowQrModal(false)}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Pair via QR Code
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                aria-label="Close QR pairing modal"
+              >
                 <X className="w-4 h-4 text-slate-400" />
               </button>
             </div>
-            <textarea
-              rows={3}
-              value={qrUriInput}
-              onChange={(e) => setQrUriInput(e.target.value)}
-              placeholder="wifilink://pair?id=...&name=...&host=...&port=49152&fp=...&pin=..."
-              required
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120]"
-            />
+
+            {(() => {
+              const typedUri = qrUriInput.trim();
+              const qrValue =
+                typedUri.startsWith('wifilink://')
+                  ? typedUri
+                  : hostPairingQrUri || null;
+              const isShowingInputUri = typedUri.startsWith('wifilink://');
+
+              return qrValue ? (
+                <div className="rounded-xl border border-slate-200 dark:border-[#22304A] bg-slate-50/80 dark:bg-[#0B1120] p-3.5 flex flex-col sm:flex-row items-center gap-4">
+                  <div className="shrink-0">
+                    <QrCodeBox value={qrValue} size={136} />
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-2 text-center sm:text-left">
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-[#38BDF8]">
+                        {isShowingInputUri ? 'Target Device QR' : 'Scan with WiFiLink App'}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                        {isShowingInputUri
+                          ? 'Generated from the URI entered below.'
+                          : 'Point your phone camera or WiFiLink scanner on the same Wi-Fi.'}
+                      </p>
+                    </div>
+
+                    {!isShowingInputUri && (
+                      <div className="space-y-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                        <div className="truncate">
+                          {localIpv4 || '127.0.0.1'}:{hostPort || 49152}
+                        </div>
+                        {hostPin && (
+                          <div className="flex items-center justify-center sm:justify-start gap-2">
+                            <span className="text-slate-400">PIN:</span>
+                            <span className="font-bold text-slate-900 dark:text-white tracking-widest">
+                              {hostPin}
+                            </span>
+                            {onRotateHostPin && (
+                              <button
+                                type="button"
+                                onClick={() => onRotateHostPin()}
+                                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-[#1B263B]"
+                                title="Rotate PIN"
+                                aria-label="Rotate PIN"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(qrValue);
+                          setCopiedQrUri(true);
+                          window.setTimeout(() => setCopiedQrUri(false), 1600);
+                        } catch {
+                          // ignore clipboard errors
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg wl-btn-secondary"
+                    >
+                      {copiedQrUri ? (
+                        <Check className="w-3 h-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {copiedQrUri ? 'Copied URI' : 'Copy QR URI'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#22304A] bg-slate-50/60 dark:bg-[#0B1120] p-4 text-center space-y-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Host beacon is offline. Enable Host QR to display a scannable QR code.
+                  </p>
+                  {onToggleHostDiscoverable && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleHostDiscoverable(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      Generate QR Code
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Or paste remote <span className="font-mono">wifilink://pair</span> URI
+              </label>
+              <textarea
+                rows={2}
+                value={qrUriInput}
+                onChange={(e) => setQrUriInput(e.target.value)}
+                placeholder="wifilink://pair?id=...&name=...&host=...&port=49152&fp=...&pin=..."
+                required
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+              />
+            </div>
+
             {qrError && <p className="text-xs text-red-500">{qrError}</p>}
+
             <button
               type="submit"
               className="w-full py-2.5 text-sm font-semibold rounded-lg wl-btn-primary"
@@ -2974,7 +3310,7 @@ export function RemoteDashboardView({
               <button
                 type="button"
                 onClick={() => setShowNoteModal(false)}
-                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-600 dark:text-slate-300"
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg wl-btn-secondary"
               >
                 Cancel
               </button>
@@ -2997,14 +3333,19 @@ export function RemoteDashboardView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl overflow-hidden"
+            className="w-full max-w-2xl wl-pane shadow-2xl"
           >
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between">
+            <div className="wl-pane-header">
               <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                 {activePreview.fileName}
               </span>
-              <button type="button" onClick={dismissActivePreview}>
-                <X className="w-4 h-4 text-slate-400" />
+              <button
+                type="button"
+                onClick={dismissActivePreview}
+                className="p-1.5 rounded-lg wl-btn-icon"
+                aria-label="Close file preview"
+              >
+                <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-4 max-h-[65vh] overflow-auto">
@@ -3049,38 +3390,45 @@ export function RemoteDashboardView({
               }
             }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-xl p-5 space-y-4"
+            className="w-full max-w-sm wl-pane shadow-2xl"
           >
-            <div className="flex items-center justify-between">
+            <div className="wl-pane-header">
               <div className="flex items-center gap-2">
                 <Pencil className="w-4 h-4 text-blue-600 dark:text-[#38BDF8]" />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
                   Rename {renameTarget.scope === 'remote' ? 'Remote' : 'Desktop'} Item
                 </h3>
               </div>
-              <button type="button" onClick={() => setRenameTarget(null)}>
-                <X className="w-4 h-4 text-slate-400" />
-              </button>
-            </div>
-            <input
-              type="text"
-              autoFocus
-              required
-              value={renameDraft}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
-            />
-            <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRenameTarget(null)}
-                className="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-500"
+                className="p-1.5 rounded-lg wl-btn-icon"
+                aria-label="Close rename modal"
               >
-                Cancel
+                <X className="w-4 h-4" />
               </button>
-              <button type="submit" className="px-4 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary">
-                Save Name
-              </button>
+            </div>
+            <div className="p-4 space-y-4">
+              <input
+                type="text"
+                autoFocus
+                required
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#22304A] bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#2B7FFF]"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRenameTarget(null)}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-secondary"
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary">
+                  Save Name
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -3094,10 +3442,17 @@ function FileTypeIcon({ entry }: { entry: RemoteFileEntry }) {
     return <Folder className="w-4 h-4 text-amber-400 fill-amber-400/20 shrink-0" />;
   }
   const ext = entry.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'apk') {
+    return (
+      <span className="w-4 h-4 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-500 dark:text-emerald-400 inline-flex items-center justify-center shrink-0">
+        <FileCode2 className="w-3 h-3" />
+      </span>
+    );
+  }
   if (ext === 'pdf') {
     return <FileText className="w-4 h-4 text-rose-400 shrink-0" />;
   }
-  if (['zip', 'tar', 'gz', 'rar', '7z', 'apk'].includes(ext)) {
+  if (['zip', 'tar', 'gz', 'rar', '7z'].includes(ext)) {
     return <FileArchive className="w-4 h-4 text-amber-300 shrink-0" />;
   }
   if (['mp3', 'wav', 'webm', 'ogg', 'm4a'].includes(ext)) {

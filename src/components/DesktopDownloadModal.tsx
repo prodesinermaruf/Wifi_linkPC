@@ -84,10 +84,10 @@ export function DesktopDownloadModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl bg-white dark:bg-[#141D2F] border border-slate-200 dark:border-[#22304A] rounded-2xl shadow-2xl overflow-hidden"
+        className="w-full max-w-xl wl-pane shadow-2xl"
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-[#22304A] flex items-center justify-between gap-4">
+        <div className="wl-pane-header">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-[#1B2A4A] text-blue-600 dark:text-[#38BDF8] flex items-center justify-center shrink-0">
               <Download className="w-4 h-4" />
@@ -104,7 +104,7 @@ export function DesktopDownloadModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1B253B]"
+            className="p-1.5 rounded-lg wl-btn-icon"
             aria-label="Close download modal"
           >
             <X className="w-4 h-4" />
@@ -113,7 +113,7 @@ export function DesktopDownloadModal({
 
         <div className="p-6 space-y-5">
           {/* OS Switcher */}
-          <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200/80 dark:border-[#22304A]">
+          <div className="grid grid-cols-3 gap-2">
             {(
               [
                 { id: 'linux', label: 'Linux (All Distros)', icon: Terminal },
@@ -127,10 +127,8 @@ export function DesktopDownloadModal({
                   key={id}
                   type="button"
                   onClick={() => setSelectedOs(id)}
-                  className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-all whitespace-nowrap ${
-                    active
-                      ? 'wl-btn-primary'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  className={`flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition-all whitespace-nowrap ${
+                    active ? 'wl-btn-primary' : 'wl-btn-secondary'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -157,7 +155,7 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/linux-installer"
                     download="wifilink-linux-installer.sh"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
                     Download Linux Installer (.sh)
@@ -165,14 +163,14 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/portable-tar-gz"
                     download="wifilink-desktop-linux-macos.tar.gz"
-                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#141D2F] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     Portable Archive (.tar.gz)
                   </a>
                   <a
                     href="/api/downloads/linux-launcher"
                     download="wifilink-linux-window.sh"
-                    className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     Window Shortcut (.sh)
@@ -214,7 +212,7 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/windows-zip"
                     download="wifilink-desktop-windows-all.zip"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
                     Download Windows Bundle (.zip)
@@ -222,7 +220,7 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/windows-launcher"
                     download="wifilink-windows-window.bat"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#141D2F] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     Quick Window Launcher (.bat)
@@ -251,7 +249,7 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/portable-tar-gz"
                     download="wifilink-desktop-linux-macos.tar.gz"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
                     Download macOS Bundle (.tar.gz)
@@ -259,7 +257,7 @@ export function DesktopDownloadModal({
                   <a
                     href="/api/downloads/macos-launcher"
                     download="wifilink-macos-window.command"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#22304A] bg-white dark:bg-[#141D2F] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B263B] whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     Quick Window (.command)

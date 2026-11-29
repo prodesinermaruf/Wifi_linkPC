@@ -7,8 +7,24 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
+  html, body, #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    margin: 0;
+  }
+
   body {
     font-family: var(--font-sans);
+  }
+
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar {
+    display: none;
   }
 
   code, pre, .font-mono {
@@ -22,28 +38,179 @@
 
 .wl-ambient-bg {
   background-image: radial-gradient(
-    ellipse 70% 50% at 88% -5%,
+    ellipse 70% 50% at 82% -8%,
     rgba(37, 99, 235, 0.08),
     transparent 65%
   );
 }
 
 .dark .wl-ambient-bg {
-  background-image: radial-gradient(
-    ellipse 75% 55% at 88% -5%,
-    rgba(37, 99, 235, 0.14),
-    transparent 65%
-  );
+  background-image:
+    radial-gradient(ellipse 75% 55% at 78% -6%, rgba(37, 117, 252, 0.16), transparent 64%),
+    radial-gradient(ellipse 50% 40% at 15% 100%, rgba(16, 185, 129, 0.05), transparent 60%);
 }
 
 .wl-btn-primary {
-  background-image: linear-gradient(135deg, #2b7fff 0%, #1a63e8 100%);
+  background-image: linear-gradient(135deg, #2b82ff 0%, #1660e6 100%);
   color: #ffffff;
-  box-shadow: 0 6px 18px -6px rgba(37, 99, 235, 0.55);
+  box-shadow: 0 8px 20px -6px rgba(29, 108, 245, 0.55);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), filter 150ms ease, box-shadow 150ms ease;
 }
 
-.wl-btn-primary:hover {
-  background-image: linear-gradient(135deg, #3b8bff 0%, #2563eb 100%);
+.wl-btn-primary:hover:not(:disabled) {
+  background-image: linear-gradient(135deg, #3b8eff 0%, #256cf0 100%);
+}
+
+.wl-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.wl-btn-secondary {
+  background-color: #ffffff;
+  border: 1px solid #dce5f1;
+  color: #334155;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.wl-btn-secondary:hover:not(:disabled) {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.dark .wl-btn-secondary {
+  background-color: #0f1c33;
+  border-color: #1f3557;
+  color: #e2e8f0;
+}
+
+.dark .wl-btn-secondary:hover:not(:disabled) {
+  background-color: #152645;
+  border-color: #2c4a78;
+  color: #ffffff;
+}
+
+.wl-btn-contrast {
+  background-color: #0f172a;
+  color: #ffffff;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+.wl-btn-contrast:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.dark .wl-btn-contrast {
+  background-color: #1a2d4d;
+  border: 1px solid #2b4775;
+  color: #f8fafc;
+}
+
+.dark .wl-btn-contrast:hover:not(:disabled) {
+  background-color: #21375c;
+}
+
+.wl-btn-icon {
+  background-color: #f8fafc;
+  border: 1px solid #dce5f1;
+  color: #64748b;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.wl-btn-icon:hover:not(:disabled) {
+  background-color: #f1f5f9;
+  color: #0f172a;
+}
+
+.dark .wl-btn-icon {
+  background-color: #0b1629;
+  border-color: #1d3254;
+  color: #94a3b8;
+}
+
+.dark .wl-btn-icon:hover:not(:disabled) {
+  background-color: #142544;
+  border-color: #2b4875;
+  color: #ffffff;
+}
+
+.wl-pane {
+  background-color: #ffffff;
+  border: 1px solid #dce5f1;
+  border-radius: 0.875rem;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.dark .wl-pane {
+  background-color: #0c172b;
+  border-color: #1c3152;
+  box-shadow: 0 12px 32px -16px rgba(2, 8, 23, 0.75);
+}
+
+.wl-pane-header {
+  padding: 0.65rem 1rem;
+  border-bottom: 1px solid #e2e8f0;
+  background-color: rgba(248, 250, 252, 0.8);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-shrink: 0;
+}
+
+.dark .wl-pane-header {
+  border-color: #1a2d4c;
+  background-color: rgba(10, 20, 38, 0.85);
+}
+
+.wl-pane-toolbar {
+  padding: 0.55rem 0.875rem;
+  border-bottom: 1px solid rgba(226, 232, 240, 0.8);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.dark .wl-pane-toolbar {
+  border-color: #182946;
+}
+
+.wl-pane-footer {
+  padding: 0.5rem 1rem;
+  border-top: 1px solid #e2e8f0;
+  background-color: rgba(248, 250, 252, 0.65);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  color: #64748b;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.dark .wl-pane-footer {
+  border-color: #1a2d4c;
+  background-color: rgba(9, 17, 34, 0.75);
+  color: #94a3b8;
+}
+
+.wl-status-pill {
+  background-color: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #059669;
+}
+
+.dark .wl-status-pill {
+  background-color: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #34d399;
 }
 
 @keyframes slideEnter {
