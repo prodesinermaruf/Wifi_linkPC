@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   Bell,
   Camera,
@@ -10,18 +11,22 @@ import {
   Layers,
   Lock,
   Maximize2,
+  Monitor,
   MousePointer,
   PhoneOff,
   Power,
   QrCode,
+  RefreshCw,
   Send,
+  ShieldAlert,
   Smartphone,
   Touchpad,
   Volume2,
   VolumeX,
   Wifi,
+  Zap,
 } from 'lucide-react';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AudioSourceMode,
   DiscoveredPeer,
@@ -30,11 +35,16 @@ import type {
   SystemActionType,
   TouchControlMode,
 } from '../types';
+import type { SlotVideoDimensions } from '../utils/h264Decoder';
 
 interface ScreenControlSurfaceProps {
   slotIndex: number;
   slotState: RemoteConnectionState;
   screenFrame: string | null;
+  videoDimensions?: SlotVideoDimensions;
+  onRegisterCanvas?: (slotIndex: number, canvas: HTMLCanvasElement) => void;
+  onUnregisterCanvas?: (slotIndex: number, canvas: HTMLCanvasElement) => void;
+  onCaptureScreenshot?: (slotIndex: number) => string | null;
   touchMode: TouchControlMode;
   discoveredPeers: DiscoveredPeer[];
   lanScanning: boolean;
@@ -46,6 +56,7 @@ interface ScreenControlSurfaceProps {
   onSubmitPin: (pin: string, slotIndex: number) => void;
   onDisconnect: (slotIndex: number) => void;
   onSendInput: (payload: Record<string, unknown>, slotIndex: number) => void;
+  onRequestStream?: (slotIndex: number, preferFastUiMirror?: boolean) => void;
   onSendSystemAction: (action: SystemActionType, slotIndex: number) => void;
   onOpenFullscreen?: (slotIndex: number) => void;
   onToggleTouchMode?: (mode: TouchControlMode) => void;
@@ -53,10 +64,37 @@ interface ScreenControlSurfaceProps {
   onToggleAudio?: (enabled: boolean, source: AudioSourceMode) => void;
 }
 
+export function computeContainedVideoBox(
+  containerW: number,
+  containerH: number,
+  videoW: number,
+  videoH: number
+): { left: number; top: number; width: number; height: number } {
+  if (containerW <= 0 || containerH <= 0) {
+    return { left: 0, top: 0, width: 1, height: 1 };
+  }
+  if (videoW <= 0 || videoH <= 0) {
+    return { left: 0, top: 0, width: containerW, height: containerH };
+  }
+  const scale = Math.min(containerW / videoW, containerH / videoH);
+  const width = videoW * scale;
+  const height = videoH * scale;
+  return {
+    left: (containerW - width) / 2,
+    top: (containerH - height) / 2,
+    width,
+    height,
+  };
+}
+
 export function ScreenControlSurface({
   slotIndex,
   slotState,
   screenFrame,
+  videoDimensions,
+  onRegisterCanvas,
+  onUnregisterCanvas,
+  onCaptureScreenshot,
   touchMode,
   discoveredPeers,
   lanScanning,
@@ -68,6 +106,7 @@ export function ScreenControlSurface({
   onSubmitPin,
   onDisconnect,
   onSendInput,
+  onRequestStream,
   onSendSystemAction,
   onOpenFullscreen,
   onToggleTouchMode,
@@ -80,19 +119,70 @@ export function ScreenControlSurface({
   const [cursorNorm, setCursorNorm] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [lastDispatch, setLastDispatch] = useState<string | null>(null);
+  const [surfaceSize, setSurfaceSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragStartRef = useRef<{ x: number; y: number; ts: number } | null>(null);
   const lastMoveSentRef = useRef<number>(0);
 
   const isConnected = slotState.status === 'CONNECTED';
+  const hasLiveCanvasFrame = Boolean(videoDimensions?.hasFrame);
+  const hasVisualFrame = hasLiveCanvasFrame || Boolean(screenFrame);
+
+  const streamW =
+    videoDimensions && videoDimensions.width > 0
+      ? videoDimensions.width
+      : isConnected
+      ? slotState.metrics.streamWidth
+      : 0;
+  const streamH =
+    videoDimensions && videoDimensions.height > 0
+      ? videoDimensions.height
+      : isConnected
+      ? slotState.metrics.streamHeight
+      : 0;
+
+  useEffect(() => {
+    const el = surfaceRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const r = el.getBoundingClientRect();
+      setSurfaceSize({ w: r.width, h: r.height });
+    };
+    syncSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncSize);
+    return () => window.removeEventListener('resize', syncSize);
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isConnected || !canvas || !onRegisterCanvas) return;
+    onRegisterCanvas(slotIndex, canvas);
+    return () => {
+      onUnregisterCanvas?.(slotIndex, canvas);
+    };
+  }, [isConnected, onRegisterCanvas, onUnregisterCanvas, slotIndex]);
+
+  const videoBox = useMemo(
+    () => computeContainedVideoBox(surfaceSize.w, surfaceSize.h, streamW, streamH),
+    [surfaceSize.h, surfaceSize.w, streamH, streamW]
+  );
 
   const normalizePoint = (clientX: number, clientY: number) => {
     const rect = surfaceRef.current?.getBoundingClientRect();
     if (!rect) return { xNorm: 0.5, yNorm: 0.5 };
+    const box = computeContainedVideoBox(rect.width, rect.height, streamW, streamH);
+    const localX = clientX - rect.left - box.left;
+    const localY = clientY - rect.top - box.top;
     return {
-      xNorm: Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width))),
-      yNorm: Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height))),
+      xNorm: Math.max(0, Math.min(1, localX / Math.max(1, box.width))),
+      yNorm: Math.max(0, Math.min(1, localY / Math.max(1, box.height))),
     };
   };
 
@@ -102,23 +192,48 @@ export function ScreenControlSurface({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isConnected) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
     const { xNorm, yNorm } = normalizePoint(e.clientX, e.clientY);
     dragStartRef.current = { x: xNorm, y: yNorm, ts: Date.now() };
+    if (touchMode === 'TRACKPAD_CURSOR') {
+      setCursorNorm({ x: xNorm, y: yNorm });
+      onSendInput(
+        {
+          type: 'input_move',
+          xNorm,
+          yNorm,
+          buttonsMask: e.button === 2 ? 2 : 1,
+        },
+        slotIndex
+      );
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isConnected || touchMode !== 'TRACKPAD_CURSOR') return;
     const { xNorm, yNorm } = normalizePoint(e.clientX, e.clientY);
     setCursorNorm({ x: xNorm, y: yNorm });
-    const now = Date.now();
-    if (now - lastMoveSentRef.current >= 40) {
+    const now = performance.now();
+    if (now - lastMoveSentRef.current >= 20) {
       lastMoveSentRef.current = now;
-      onSendInput({ type: 'input_move', xNorm, yNorm }, slotIndex);
+      const buttonsMask = (e.buttons & 1) !== 0 ? 1 : (e.buttons & 2) !== 0 ? 2 : 0;
+      onSendInput({ type: 'input_move', xNorm, yNorm, buttonsMask }, slotIndex);
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isConnected) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     const { xNorm, yNorm } = normalizePoint(e.clientX, e.clientY);
     const start = dragStartRef.current;
     dragStartRef.current = null;
@@ -126,7 +241,7 @@ export function ScreenControlSurface({
     if (start) {
       const dist = Math.hypot(xNorm - start.x, yNorm - start.y);
       const durationMs = Math.max(40, Date.now() - start.ts);
-      if (dist > 0.03) {
+      if (dist > 0.025) {
         onSendInput(
           {
             type: 'input_drag',
@@ -160,16 +275,21 @@ export function ScreenControlSurface({
     setLastDispatch(`Tap (${tapX.toFixed(2)}, ${tapY.toFixed(2)})`);
   };
 
+  const handlePointerCancel = () => {
+    dragStartRef.current = null;
+  };
+
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!isConnected) return;
     const { xNorm, yNorm } = normalizePoint(e.clientX, e.clientY);
+    const clampNorm = (v: number) => Math.max(-1, Math.min(1, v));
     onSendInput(
       {
         type: 'input_scroll',
         xNorm,
         yNorm,
-        deltaX: Math.round(e.deltaX),
-        deltaY: Math.round(e.deltaY),
+        deltaXNorm: clampNorm(-e.deltaX / 300),
+        deltaYNorm: clampNorm(-e.deltaY / 300),
       },
       slotIndex
     );
@@ -185,9 +305,11 @@ export function ScreenControlSurface({
   };
 
   const handleScreenshot = () => {
-    if (!screenFrame || slotState.status !== 'CONNECTED') return;
+    if (slotState.status !== 'CONNECTED') return;
+    const dataUrl = onCaptureScreenshot?.(slotIndex) || screenFrame;
+    if (!dataUrl) return;
     const a = document.createElement('a');
-    a.href = screenFrame;
+    a.href = dataUrl;
     a.download = `wifilink-screen-${slotIndex + 1}-${slotState.metrics.peerName.replace(/\s+/g, '-').toLowerCase()}.jpg`;
     a.click();
   };
@@ -202,6 +324,14 @@ export function ScreenControlSurface({
       : slotState.status === 'ERROR'
       ? 'bg-red-400'
       : 'bg-slate-400';
+
+  const pointerAccessBlocked =
+    isConnected &&
+    (!slotState.metrics.remoteInputReady ||
+      Boolean(
+        slotState.metrics.controlSupport &&
+          /PROTECTED|RESTRICTED|UNSUPPORTED/i.test(slotState.metrics.controlSupport)
+      ));
 
   return (
     <section className="wl-pane h-full min-h-0 overflow-hidden flex flex-col">
@@ -234,12 +364,41 @@ export function ScreenControlSurface({
               <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
                 {slotState.metrics.host}:{slotState.metrics.port} · RTT {slotState.metrics.rttMs} ms ·{' '}
                 {slotState.metrics.fps} fps
+                {streamW > 0 && streamH > 0 ? ` · ${streamW}×${streamH}` : ''}
                 {slotState.metrics.batteryPercent !== null
                   ? ` · ${slotState.metrics.batteryPercent}%`
                   : ''}
               </p>
             )}
           </div>
+
+          {/* Access / Permission Indicator */}
+          {isConnected && (
+            <span
+              className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${
+                pointerAccessBlocked
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+              }`}
+              title={
+                slotState.metrics.controlNote ||
+                (slotState.metrics.remoteInputReady
+                  ? 'Remote pointer & accessibility injection active'
+                  : 'Accessibility permission required on target device for remote pointer clicks')
+              }
+            >
+              {pointerAccessBlocked ? (
+                <>
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  <span>
+                    {!slotState.metrics.remoteInputReady ? 'Pointer Access Off' : 'Protected Window'}
+                  </span>
+                </>
+              ) : (
+                <span>Pointer Ready</span>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -286,7 +445,32 @@ export function ScreenControlSurface({
             </button>
           )}
 
-          {isConnected && screenFrame && (
+          {isConnected && onRequestStream && (
+            <>
+              <button
+                type="button"
+                onClick={() => onRequestStream(slotIndex, false)}
+                className="p-1.5 rounded-lg wl-btn-icon"
+                title="Refresh video keyframe"
+                aria-label="Refresh video keyframe"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#38BDF8]" />
+              </button>
+              {!compact && (
+                <button
+                  type="button"
+                  onClick={() => onRequestStream(slotIndex, true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg wl-btn-icon"
+                  title="Request high-FPS Accessibility Fast UI Mirror"
+                >
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  Fast Mirror
+                </button>
+              )}
+            </>
+          )}
+
+          {isConnected && hasVisualFrame && (
             <button
               type="button"
               onClick={handleScreenshot}
@@ -315,10 +499,10 @@ export function ScreenControlSurface({
               type="button"
               onClick={() => onOpenFullscreen(slotIndex)}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg wl-btn-icon"
-              title="Expand full-screen modal"
+              title="Open full window viewer"
             >
               <Maximize2 className="w-3.5 h-3.5" />
-              Expand
+              Full Window
             </button>
           )}
 
@@ -343,14 +527,26 @@ export function ScreenControlSurface({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
           className={`relative w-full h-full min-h-0 rounded-xl border border-[#1E2E4A] bg-[#0B1325] flex items-center justify-center overflow-hidden select-none touch-none ${
             isConnected ? 'cursor-crosshair' : ''
           }`}
         >
+          {/* Direct zero-copy GPU <canvas> renderer */}
+          {isConnected && (
+            <canvas
+              ref={canvasRef}
+              data-wl-slot-canvas="true"
+              className={`w-full h-full object-contain pointer-events-none ${
+                hasLiveCanvasFrame ? 'block' : 'hidden'
+              }`}
+            />
+          )}
+
           {isConnected ? (
-            screenFrame ? (
+            hasLiveCanvasFrame ? null : screenFrame ? (
               <img
                 src={screenFrame}
                 alt={`${slotState.metrics.peerName} live screen`}
@@ -358,21 +554,52 @@ export function ScreenControlSurface({
                 draggable={false}
               />
             ) : (
-              <div className="text-center px-5 space-y-2 pointer-events-none">
-                <div className="w-11 h-11 rounded-2xl mx-auto bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                  <Wifi className="w-5 h-5" />
+              <div className="text-center px-5 space-y-2.5">
+                <div className="w-11 h-11 rounded-2xl mx-auto bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 pointer-events-none">
+                  <Monitor className="w-5 h-5" />
                 </div>
-                <p className="text-sm font-semibold text-white">
+                <p className="text-sm font-semibold text-white pointer-events-none">
                   {slotState.metrics.isScreenReceiving
-                    ? 'Streaming Live Screen…'
-                    : 'Screen Control Surface Connected'}
+                    ? 'Awaiting Video Keyframe…'
+                    : 'Screen Share Permission Needed on Phone'}
                 </p>
-                <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                  Tap, drag/swipe, or scroll directly inside this viewport to control{' '}
-                  <span className="text-slate-200 font-medium">{slotState.metrics.peerName}</span>.
+                <p className="text-xs text-slate-400 max-w-sm mx-auto pointer-events-none">
+                  {slotState.metrics.isScreenReceiving
+                    ? `Tap, swipe, or scroll here to control ${slotState.metrics.peerName}.`
+                    : `Accept screen capture on ${slotState.metrics.peerName} or use Fast Mirror via Accessibility.`}
                 </p>
+                {!slotState.metrics.remoteInputReady && (
+                  <p className="inline-flex items-center gap-1.5 text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1 pointer-events-none">
+                    <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                    Enable WiFiLink Accessibility Service on Android for touch &amp; pointer control.
+                  </p>
+                )}
+                {onRequestStream && (
+                  <div
+                    className="flex flex-wrap items-center justify-center gap-2 pt-1"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onPointerUp={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onRequestStream(slotIndex, false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg wl-btn-primary"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Request Screen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRequestStream(slotIndex, true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#22304A] bg-[#141D2F] text-slate-200 hover:bg-[#1B263B]"
+                    >
+                      <Zap className="w-3.5 h-3.5 text-amber-400" />
+                      Fast Mirror
+                    </button>
+                  </div>
+                )}
                 {lastDispatch && (
-                  <p className="font-mono text-[11px] text-[#60A5FA] tabular-nums">
+                  <p className="font-mono text-[11px] text-[#60A5FA] tabular-nums pointer-events-none">
                     Sent: {lastDispatch}
                   </p>
                 )}
@@ -520,21 +747,32 @@ export function ScreenControlSurface({
             </div>
           )}
 
-          {/* Live Trackpad Cursor Overlay */}
-          {isConnected && touchMode === 'TRACKPAD_CURSOR' && (
+          {/* Exact object-contain aligned Pointer / Ripple Overlay Box */}
+          {isConnected && (
             <div
-              className="pointer-events-none absolute w-3.5 h-3.5 -ml-1.5 -mt-1.5 rounded-full border-2 border-white bg-[#2B7FFF] shadow"
-              style={{ left: `${cursorNorm.x * 100}%`, top: `${cursorNorm.y * 100}%` }}
-            />
-          )}
+              className="pointer-events-none absolute"
+              style={{
+                left: `${videoBox.left}px`,
+                top: `${videoBox.top}px`,
+                width: `${videoBox.width}px`,
+                height: `${videoBox.height}px`,
+              }}
+            >
+              {touchMode === 'TRACKPAD_CURSOR' && (
+                <div
+                  className="pointer-events-none absolute w-3.5 h-3.5 -ml-1.5 -mt-1.5 rounded-full border-2 border-white bg-[#2B7FFF] shadow"
+                  style={{ left: `${cursorNorm.x * 100}%`, top: `${cursorNorm.y * 100}%` }}
+                />
+              )}
 
-          {/* Pointer Tap Ripple */}
-          {ripple && (
-            <span
-              key={ripple.key}
-              className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-[#38BDF8] opacity-80"
-              style={{ left: `${ripple.x * 100}%`, top: `${ripple.y * 100}%` }}
-            />
+              {ripple && (
+                <span
+                  key={ripple.key}
+                  className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-[#38BDF8] opacity-80"
+                  style={{ left: `${ripple.x * 100}%`, top: `${ripple.y * 100}%` }}
+                />
+              )}
+            </div>
           )}
         </div>
       </div>

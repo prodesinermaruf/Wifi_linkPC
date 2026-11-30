@@ -1,7 +1,12 @@
 import {
   Download,
+  FolderOpen,
+  Keyboard,
   KeyRound,
   LogOut,
+  Monitor,
+  MousePointer,
+  RefreshCw,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -9,12 +14,18 @@ import {
   Wifi,
 } from 'lucide-react';
 import React, { useState } from 'react';
-import type { AuthenticatedUser, DesktopPreferences, ThemePreference } from '../types';
+import type {
+  AuthenticatedUser,
+  DesktopCapabilitiesInfo,
+  DesktopPreferences,
+  ThemePreference,
+} from '../types';
 import { PageHeaderBanner, PageStatusBanner } from './PageBannerFooter';
 
 interface AccountAuthViewProps {
   currentUser: AuthenticatedUser | null;
   preferences: DesktopPreferences;
+  capabilities?: DesktopCapabilitiesInfo | null;
   authBusy: boolean;
   authError: string | null;
   authNotice: string | null;
@@ -22,6 +33,7 @@ interface AccountAuthViewProps {
   isLanReady?: boolean;
   onSetTheme: (theme: ThemePreference) => void;
   onUpdatePreferences: (patch: Partial<DesktopPreferences>) => void;
+  onRefreshCapabilities?: () => void;
   onClearFeedback: () => void;
   onLoginNormal: (username: string, password: string) => void;
   onRegisterNormal: (username: string, password: string) => void;
@@ -35,6 +47,7 @@ interface AccountAuthViewProps {
 export function AccountAuthView({
   currentUser,
   preferences,
+  capabilities = null,
   authBusy,
   authError,
   authNotice,
@@ -42,6 +55,7 @@ export function AccountAuthView({
   isLanReady = true,
   onSetTheme,
   onUpdatePreferences,
+  onRefreshCapabilities,
   onClearFeedback,
   onLoginNormal,
   onRegisterNormal,
@@ -387,6 +401,163 @@ export function AccountAuthView({
               </div>
             </section>
           )}
+
+          {/* PC Access Scope & OS Control Readiness */}
+          <section className="wl-pane shrink-0">
+            <div className="wl-pane-header">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                  PC Full Access Permissions &amp; OS Drivers
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Control PC files, display capture, OS pointer &amp; keyboard bridges
+                </p>
+              </div>
+              {onRefreshCapabilities && (
+                <button
+                  type="button"
+                  onClick={onRefreshCapabilities}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg wl-btn-secondary shrink-0"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Probe
+                </button>
+              )}
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-[#162742] text-xs">
+              <div className="px-4 py-2.5 space-y-2">
+                <div>
+                  <span className="block font-medium text-slate-900 dark:text-white">
+                    PC File Access Scope
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 block truncate">
+                    Choose Full System (/ &amp; drives), PC Home (~), or ~/.wifilink/shared
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['FULL_SYSTEM', 'Full System (/)'],
+                      ['HOME_DIRECTORY', 'Home (~)'],
+                      ['SHARED_ONLY', 'Shared Only'],
+                    ] as const
+                  ).map(([scopeKey, label]) => {
+                    const active = (preferences.pcFileAccessScope ?? 'HOME_DIRECTORY') === scopeKey;
+                    return (
+                      <button
+                        key={scopeKey}
+                        type="button"
+                        onClick={() => onUpdatePreferences({ pcFileAccessScope: scopeKey })}
+                        className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap ${
+                          active ? 'wl-btn-primary' : 'wl-btn-secondary'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 px-4 py-2.5 cursor-pointer hover:bg-slate-50 dark:hover:bg-[#122240]/50">
+                <span className="min-w-0">
+                  <span className="block font-medium text-slate-900 dark:text-white">
+                    OS-Wide Pointer, Click, Scroll &amp; Keyboard Control
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 block truncate">
+                    Dispatch authenticated mobile inputs to real OS windows when X11/macOS/Wayland backend is present
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={preferences.osControlEnabled !== false}
+                  onChange={(e) => onUpdatePreferences({ osControlEnabled: e.target.checked })}
+                  className="w-4 h-4 accent-[#2B82FF] shrink-0"
+                />
+              </label>
+            </div>
+
+            <div className="p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 border-t border-slate-100 dark:border-[#162742] bg-slate-50/50 dark:bg-[#091224]">
+              <div className="p-2 rounded-lg border border-slate-200 dark:border-[#1A2D4C] bg-white dark:bg-[#0D182E]">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <FolderOpen className="w-3.5 h-3.5 text-blue-500" />
+                  <span>PC Files</span>
+                </div>
+                <p className="mt-1 text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400 truncate">
+                  {preferences.pcFileAccessScope === 'FULL_SYSTEM'
+                    ? 'Full System (/)'
+                    : preferences.pcFileAccessScope === 'SHARED_ONLY'
+                    ? 'Shared Only'
+                    : 'Home (~)'}
+                </p>
+              </div>
+
+              <div className="p-2 rounded-lg border border-slate-200 dark:border-[#1A2D4C] bg-white dark:bg-[#0D182E]">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Monitor className="w-3.5 h-3.5 text-blue-500" />
+                  <span>PC Screen</span>
+                </div>
+                <p className="mt-1 text-xs font-mono font-semibold text-slate-900 dark:text-white truncate">
+                  {capabilities?.screenBackend || 'Browser + Workspace'}
+                </p>
+              </div>
+
+              <div className="p-2 rounded-lg border border-slate-200 dark:border-[#1A2D4C] bg-white dark:bg-[#0D182E]">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <MousePointer className="w-3.5 h-3.5 text-blue-500" />
+                  <span>PC Pointer</span>
+                </div>
+                <p
+                  className={`mt-1 text-xs font-mono font-semibold truncate ${
+                    capabilities?.osPointerAvailable && preferences.osControlEnabled !== false
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {capabilities?.osPointerAvailable && preferences.osControlEnabled !== false
+                    ? capabilities.inputBackend || 'OS Cursor Ready'
+                    : 'Workspace UI Only'}
+                </p>
+              </div>
+
+              <div className="p-2 rounded-lg border border-slate-200 dark:border-[#1A2D4C] bg-white dark:bg-[#0D182E]">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Keyboard className="w-3.5 h-3.5 text-blue-500" />
+                  <span>PC Keyboard</span>
+                </div>
+                <p
+                  className={`mt-1 text-xs font-mono font-semibold truncate ${
+                    capabilities?.osKeyboardAvailable && preferences.osControlEnabled !== false
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {capabilities?.osKeyboardAvailable && preferences.osControlEnabled !== false
+                    ? capabilities.inputBackend || 'OS Keys Ready'
+                    : 'Workspace UI Only'}
+                </p>
+              </div>
+            </div>
+
+            {(capabilities?.pointerError ||
+              capabilities?.keyboardError ||
+              capabilities?.screenError ||
+              (capabilities?.setupHints && capabilities.setupHints.length > 0)) && (
+              <div className="px-3 pb-3 pt-1 bg-slate-50/50 dark:bg-[#091224] space-y-1 text-[11px] text-amber-700 dark:text-amber-300">
+                {capabilities.pointerError && <p>Pointer: {capabilities.pointerError}</p>}
+                {capabilities.keyboardError && capabilities.keyboardError !== capabilities.pointerError && (
+                  <p>Keyboard: {capabilities.keyboardError}</p>
+                )}
+                {capabilities.screenError && <p>Screen: {capabilities.screenError}</p>}
+                {capabilities.setupHints?.map((hint) => (
+                  <p key={hint} className="font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                    Hint: {hint}
+                  </p>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
 
         {/* Right Pane Column: Theme, LAN Auto-Connect, Desktop Bundle & Tier Matrix */}
@@ -525,15 +696,17 @@ export function AccountAuthView({
             <table className="w-full text-left border-collapse text-xs">
               <tbody className="divide-y divide-slate-100 dark:divide-[#162742]">
                 <tr>
-                  <td className="py-2.5 pl-4 pr-2 font-medium text-slate-900 dark:text-white">Guest</td>
+                  <td className="py-2.5 pl-4 pr-2 font-semibold text-blue-600 dark:text-[#60A5FA]">
+                    Desktop Workspace
+                  </td>
                   <td className="py-2.5 pr-4 text-right text-slate-500 dark:text-slate-400">
-                    Speed Monitor · LAN Radar
+                    Full Remote Hub, Display Share &amp; TLS Host
                   </td>
                 </tr>
                 <tr>
                   <td className="py-2.5 pl-4 pr-2 font-medium text-slate-900 dark:text-white">Normal</td>
                   <td className="py-2.5 pr-4 text-right text-slate-500 dark:text-slate-400">
-                    Guest + Persistent Speed History
+                    Speed Monitor &amp; LAN Radar Only
                   </td>
                 </tr>
                 <tr>
@@ -541,7 +714,7 @@ export function AccountAuthView({
                     Advanced
                   </td>
                   <td className="py-2.5 pr-4 text-right text-slate-500 dark:text-slate-400">
-                    Full Remote Hub, File Manager &amp; TLS Host
+                    Full Remote Hub + Authenticated Cloud Profile
                   </td>
                 </tr>
               </tbody>

@@ -230,6 +230,7 @@ Section: net
 Priority: optional
 Architecture: all
 Depends: nodejs (>= 18.0.0) | nodejs
+Recommends: xdotool, ydotool, wtype, ffmpeg, scrot, grim
 Maintainer: WiFiLink <support@wifilink.local>
 Installed-Size: ${installedKb}
 Description: WiFiLink Remote Access & LAN File Manager
@@ -242,6 +243,18 @@ set -e
 chmod +x /opt/wifilink-desktop/start-linux.sh /usr/local/bin/wifilink || true
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+echo "WiFiLink Desktop capability check:"
+echo "  Session: \${XDG_SESSION_TYPE:-unknown} (DISPLAY=\${DISPLAY:-unset}, WAYLAND_DISPLAY=\${WAYLAND_DISPLAY:-unset})"
+for bin in node xdotool ydotool ydotoold wtype ffmpeg scrot grim; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    echo "  [OK] $bin -> $(command -v "$bin")"
+  else
+    echo "  [MISSING] $bin"
+  fi
+done
+if [ -e /dev/uinput ]; then
+  echo "  /dev/uinput permissions: $(ls -l /dev/uinput 2>/dev/null || echo present)"
 fi
 exit 0
 `;
@@ -319,6 +332,16 @@ cd "$APP_DIR"
 export NODE_ENV=production
 export PORT="$PORT"
 
+if [ "\${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "\${WAYLAND_DISPLAY:-}" ]; then
+  if ! command -v ydotool >/dev/null 2>&1; then
+    echo "Tip: Wayland detected. Install ydotool + wtype (and grim) for OS-wide pointer, keyboard & screen share."
+  elif [ -e /dev/uinput ] && [ ! -w /dev/uinput ]; then
+    echo "Tip: /dev/uinput is not writable by $(id -un). Add user to 'input' group + udev rule so ydotool can control Wayland pointer/keys."
+  fi
+elif ! command -v xdotool >/dev/null 2>&1; then
+  echo "Tip: Install xdotool (and ffmpeg or scrot) for OS-wide remote cursor, keyboard & native screen share."
+fi
+
 if ! (command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:\${PORT}/api/health" >/dev/null 2>&1); then
   nohup node "$APP_DIR/wifilink-server.cjs" > "$APP_DIR/wifilink.log" 2>&1 &
   SERVER_PID=$!
@@ -331,14 +354,48 @@ if ! (command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:\${PORT}/ap
   done
 fi
 
+find_chromium_browser() {
+  local candidates=(
+    "/opt/brave-origin-bin/brave"
+    "/opt/brave.com/brave/brave"
+    "/usr/bin/brave-browser"
+    "/usr/bin/brave"
+    "brave-browser"
+    "brave"
+    "google-chrome"
+    "google-chrome-stable"
+    "chromium"
+    "chromium-browser"
+    "microsoft-edge"
+    "microsoft-edge-stable"
+    "vivaldi-stable"
+    "opera"
+  )
+  for candidate in "\${candidates[@]}"; do
+    if [[ "$candidate" == /* ]]; then
+      if [ -x "$candidate" ]; then
+        echo "$candidate"
+        return 0
+      fi
+    elif command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 URL="http://127.0.0.1:\${PORT}"
-for browser in google-chrome chromium chromium-browser brave-browser microsoft-edge; do
-  if command -v "$browser" >/dev/null 2>&1; then
-    "$browser" --app="$URL" >/dev/null 2>&1 &
-    exit 0
-  fi
-done
+BROWSER_BIN="$(find_chromium_browser || true)"
+if [ -n "$BROWSER_BIN" ]; then
+  echo "Launching WiFiLink in chromeless app mode via $BROWSER_BIN..."
+  nohup "$BROWSER_BIN" --app="$URL" --new-window >/dev/null 2>&1 &
+  exit 0
+fi
+
+echo "Warning: No Chromium/Brave browser found for chromeless --app window (checked /opt/brave-origin-bin/brave, brave-browser, google-chrome, chromium, microsoft-edge)."
 if command -v xdg-open >/dev/null 2>&1; then
+  echo "Falling back to xdg-open $URL"
   xdg-open "$URL" >/dev/null 2>&1 &
 else
   echo "WiFiLink Desktop is live at $URL"
@@ -537,13 +594,39 @@ export async function generateDesktopArtifact(
   if (artifactId === 'linux-launcher') {
     const script = `#!/usr/bin/env bash
 # WiFiLink Desktop Quick Window Launcher (Linux any distro)
+set -euo pipefail
 URL="\${1:-${lanUrl}}"
-for browser in google-chrome chromium chromium-browser brave-browser microsoft-edge; do
-  if command -v "$browser" >/dev/null 2>&1; then
-    exec "$browser" --app="$URL"
+candidates=(
+  "/opt/brave-origin-bin/brave"
+  "/opt/brave.com/brave/brave"
+  "/usr/bin/brave-browser"
+  "/usr/bin/brave"
+  "brave-browser"
+  "brave"
+  "google-chrome"
+  "google-chrome-stable"
+  "chromium"
+  "chromium-browser"
+  "microsoft-edge"
+  "microsoft-edge-stable"
+  "vivaldi-stable"
+  "opera"
+)
+for browser in "\${candidates[@]}"; do
+  if [[ "$browser" == /* ]]; then
+    if [ -x "$browser" ]; then
+      exec "$browser" --app="$URL" --new-window
+    fi
+  elif command -v "$browser" >/dev/null 2>&1; then
+    exec "$(command -v "$browser")" --app="$URL" --new-window
   fi
 done
-exec xdg-open "$URL"
+echo "Warning: No Chromium/Brave browser found for chromeless --app mode; falling back to xdg-open." >&2
+if command -v xdg-open >/dev/null 2>&1; then
+  exec xdg-open "$URL"
+fi
+echo "Open WiFiLink manually in your browser at: $URL" >&2
+exit 1
 `;
     return {
       filename: 'wifilink-linux-window.sh',
@@ -638,27 +721,88 @@ BIN_DIR="\${HOME}/.local/bin"
 
 echo "=== WiFiLink Desktop Universal Linux Installer ==="
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 18+ not detected."
-  if [ "\${EUID:-$(id -u)}" -eq 0 ] || command -v sudo >/dev/null 2>&1; then
-    SUDO=""; [ "\${EUID:-$(id -u)}" -ne 0 ] && SUDO="sudo"
-    if command -v apt-get >/dev/null 2>&1; then
-      echo "Installing Node.js via apt-get..."
-      $SUDO apt-get update && $SUDO apt-get install -y nodejs
-    elif command -v dnf >/dev/null 2>&1; then
-      echo "Installing Node.js via dnf..."
-      $SUDO dnf install -y nodejs
-    elif command -v pacman >/dev/null 2>&1; then
-      echo "Installing Node.js via pacman..."
-      $SUDO pacman -S --noconfirm nodejs
-    elif command -v zypper >/dev/null 2>&1; then
-      echo "Installing Node.js via zypper..."
-      $SUDO zypper install -y nodejs
-    elif command -v apk >/dev/null 2>&1; then
-      echo "Installing Node.js via apk..."
-      $SUDO apk add --no-cache nodejs
+IS_WAYLAND=0
+if [ "\${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "\${WAYLAND_DISPLAY:-}" ]; then
+  IS_WAYLAND=1
+fi
+
+NEED_DEPS=0
+for required_bin in node xdotool scrot; do
+  if ! command -v "$required_bin" >/dev/null 2>&1; then
+    NEED_DEPS=1
+  fi
+done
+if [ "$IS_WAYLAND" -eq 1 ]; then
+  if ! command -v ydotool >/dev/null 2>&1 || ! command -v wtype >/dev/null 2>&1 || ! command -v grim >/dev/null 2>&1; then
+    NEED_DEPS=1
+  fi
+fi
+
+run_pkg_install() {
+  local pm="$1"
+  shift
+  local prefix=()
+  if [ "\${EUID:-$(id -u)}" -ne 0 ]; then
+    if ! command -v sudo >/dev/null 2>&1; then
+      echo "ERROR: Root privileges (sudo) are required to install missing packages via $pm, but sudo was not found." >&2
+      echo "Run manually as root: $pm $*" >&2
+      return 1
+    fi
+    if sudo -n true >/dev/null 2>&1 || [ -t 0 ]; then
+      prefix=(sudo)
+    else
+      echo "ERROR: Non-interactive shell cannot prompt for sudo password while installing via $pm." >&2
+      echo "Run manually in a terminal: sudo $pm $*" >&2
+      return 1
     fi
   fi
+
+  if ! "\${prefix[@]}" "$pm" "$@"; then
+    local rc=$?
+    echo "ERROR: Package installation command failed (exit code $rc): \${prefix[*]} $pm $*" >&2
+    return $rc
+  fi
+  return 0
+}
+
+INSTALL_WARNINGS=()
+if [ "$NEED_DEPS" -eq 1 ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "Installing runtime & OS desktop control tools (nodejs, xdotool, ydotool, wtype, ffmpeg, scrot, grim) via apt-get..."
+    if ! run_pkg_install apt-get update || ! run_pkg_install apt-get install -y nodejs xdotool ydotool wtype ffmpeg scrot grim; then
+      INSTALL_WARNINGS+=("apt-get install had errors; run manually: sudo apt-get update && sudo apt-get install -y nodejs xdotool ydotool wtype ffmpeg scrot grim")
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "Installing runtime & OS desktop control tools via dnf..."
+    if ! run_pkg_install dnf install -y nodejs xdotool ydotool wtype ffmpeg scrot grim; then
+      INSTALL_WARNINGS+=("dnf install had errors; run manually: sudo dnf install -y nodejs xdotool ydotool wtype ffmpeg scrot grim")
+    fi
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "Installing runtime & OS desktop control tools via pacman..."
+    if ! run_pkg_install pacman -S --noconfirm --needed nodejs xdotool ydotool wtype ffmpeg scrot grim; then
+      INSTALL_WARNINGS+=("pacman install had errors; run manually: sudo pacman -S --needed nodejs xdotool ydotool wtype ffmpeg scrot grim")
+    fi
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "Installing runtime & OS desktop control tools via zypper..."
+    if ! run_pkg_install zypper install -y nodejs xdotool ydotool wtype ffmpeg scrot grim; then
+      INSTALL_WARNINGS+=("zypper install had errors; run manually: sudo zypper install -y nodejs xdotool ydotool wtype ffmpeg scrot grim")
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    echo "Installing runtime & OS desktop control tools via apk..."
+    if ! run_pkg_install apk add --no-cache nodejs xdotool ydotool wtype ffmpeg scrot grim; then
+      INSTALL_WARNINGS+=("apk add had errors; run manually: sudo apk add --no-cache nodejs xdotool ydotool wtype ffmpeg scrot grim")
+    fi
+  else
+    INSTALL_WARNINGS+=("Unsupported package manager; ensure nodejs 18+, xdotool, ydotool, wtype, ffmpeg, scrot, grim are installed.")
+  fi
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "FATAL: Node.js 18+ could not be installed automatically. Aborting installer." >&2
+  for w in "\${INSTALL_WARNINGS[@]:-}"; do
+    [ -n "$w" ] && echo "  - $w" >&2
+  done
+  exit 1
 fi
 
 mkdir -p "$INSTALL_DIR" "$DESKTOP_DIR" "$BIN_DIR"
@@ -680,7 +824,42 @@ EOF
 ln -sf "$APP_DIR/start-linux.sh" "$BIN_DIR/wifilink"
 echo "Installed WiFiLink Desktop to $APP_DIR"
 echo "Desktop launcher registered at $DESKTOP_DIR/wifilink.desktop"
-exec "$APP_DIR/start-linux.sh"
+
+echo ""
+echo "=== Post-Install Capability Check ==="
+echo "Display Session: \${XDG_SESSION_TYPE:-unknown} (DISPLAY=\${DISPLAY:-unset}, WAYLAND_DISPLAY=\${WAYLAND_DISPLAY:-unset})"
+for bin in node xdotool ydotool ydotoold wtype ffmpeg scrot grim; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    echo "  [OK] $bin -> $(command -v "$bin")"
+  else
+    echo "  [MISSING] $bin"
+  fi
+done
+if [ -e /dev/uinput ]; then
+  if [ -w /dev/uinput ]; then
+    echo "  [OK] /dev/uinput is writable by $(id -un)"
+  else
+    echo "  [ACTION NEEDED] /dev/uinput is not writable by $(id -un)."
+    echo "    Fix for Wayland ydotool: sudo usermod -aG input \$(id -un) && echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"' | sudo tee /etc/udev/rules.d/80-uinput.rules"
+  fi
+fi
+if [ "\${#INSTALL_WARNINGS[@]}" -gt 0 ]; then
+  for w in "\${INSTALL_WARNINGS[@]}"; do
+    echo "  [WARN] $w"
+  done
+fi
+
+PORT="\${PORT:-3000}"
+"$APP_DIR/start-linux.sh" &
+sleep 1.5
+if command -v curl >/dev/null 2>&1; then
+  CAP_JSON="$(curl -fsS "http://127.0.0.1:\${PORT}/api/capabilities?refresh=1" 2>/dev/null || true)"
+  if [ -n "$CAP_JSON" ]; then
+    echo "Live Capability Probe (/api/capabilities?refresh=1):"
+    echo "$CAP_JSON"
+  fi
+fi
+wait || true
 exit 0
 __WIFILINK_TAR_GZ_BELOW__
 `;

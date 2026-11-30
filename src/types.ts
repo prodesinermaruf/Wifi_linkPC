@@ -173,6 +173,8 @@ export interface SessionMetrics {
   remoteInputReady: boolean;
   batteryPercent: number | null;
   activeAppName: string | null;
+  controlSupport?: string | null;
+  controlNote?: string | null;
 }
 
 export type RemoteConnectionState =
@@ -268,6 +270,44 @@ export interface RemoteAudioState {
   muted: boolean;
   liveLevel: number;
   sampleRateHz: number;
+  error?: string | null;
+}
+
+export interface MicStreamState {
+  active: boolean;
+  muted: boolean;
+  level: number;
+  sampleRateHz: number;
+  error: string | null;
+}
+
+export type PcFileAccessScope = 'FULL_SYSTEM' | 'HOME_DIRECTORY' | 'SHARED_ONLY';
+
+export interface DesktopQuickRoot {
+  label: string;
+  relativePath: string;
+}
+
+export interface DesktopCapabilitiesInfo {
+  platform: string;
+  displayServer: 'x11' | 'wayland' | 'windows' | 'macos' | 'headless';
+  hasGuiSession: boolean;
+  osPointerAvailable: boolean;
+  osKeyboardAvailable: boolean;
+  osScreenCaptureAvailable: boolean;
+  nativeScreenSharing: boolean;
+  osControlEnabled: boolean;
+  inputBackend: string | null;
+  screenBackend: string | null;
+  pointerError?: string | null;
+  keyboardError?: string | null;
+  screenError?: string | null;
+  uinputWritable?: boolean;
+  ydotooldRunning?: boolean;
+  setupHints?: string[];
+  fileAccessScope: PcFileAccessScope;
+  fileRootPath: string;
+  quickRoots: DesktopQuickRoot[];
 }
 
 export interface DesktopPreferences {
@@ -279,6 +319,8 @@ export interface DesktopPreferences {
   autoHostOnLan: boolean;
   autoApproveSameLan: boolean;
   themePreference: ThemePreference;
+  pcFileAccessScope?: PcFileAccessScope;
+  osControlEnabled?: boolean;
 }
 
 export interface DesktopIdentityInfo {
@@ -320,12 +362,24 @@ export interface AnytimeMobileState {
   }[];
 }
 
-export type SpecialKeyName = 'ENTER' | 'BACKSPACE' | 'TAB' | 'ESCAPE' | 'SPACE';
+export type SpecialKeyName =
+  | 'ENTER'
+  | 'BACKSPACE'
+  | 'TAB'
+  | 'ESCAPE'
+  | 'SPACE'
+  | 'UP'
+  | 'DOWN'
+  | 'LEFT'
+  | 'RIGHT'
+  | 'DELETE'
+  | 'HOME'
+  | 'END';
 
 export type MobileCommandPayload =
   | { kind: 'cursor_move'; xNorm: number; yNorm: number }
   | { kind: 'cursor_click'; xNorm: number; yNorm: number; button: 'left' | 'right' }
-  | { kind: 'scroll'; deltaY: number }
+  | { kind: 'scroll'; deltaY: number; deltaX?: number; xNorm?: number; yNorm?: number }
   | { kind: 'key_text'; text: string }
   | { kind: 'special_key'; key: SpecialKeyName }
   | { kind: 'clipboard_push'; text: string }
@@ -366,4 +420,5 @@ export interface AutoConnectLanResult {
   matchedPeer?: DiscoveredPeer | null;
   message?: string;
 }
+
 

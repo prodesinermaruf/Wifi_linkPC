@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertCircle,
   AppWindow,
   ArrowDown,
   ArrowLeftRight,
@@ -26,8 +27,10 @@ import {
   LayoutGrid,
   List,
   Mic,
+  MicOff,
   Monitor,
   MonitorSmartphone,
+  MonitorUp,
   Pencil,
   PhoneOff,
   QrCode,
@@ -50,10 +53,15 @@ import type {
   AudioRecordingItem,
   AudioSourceMode,
   ConnectionHistoryRecord,
+  DesktopCapabilitiesInfo,
   DesktopPreferences,
+  DesktopQuickRoot,
   DiscoveredPeer,
   FilePreviewData,
+  HostClientInfo,
   InstalledAppSummary,
+  MicStreamState,
+  PcFileAccessScope,
   ProtocolLogEntry,
   RemoteAudioState,
   RemoteConnectionState,
@@ -71,6 +79,7 @@ import {
   formatClockTime,
   formatRelativeFileTime,
 } from '../utils/format';
+import type { SlotVideoDimensions } from '../utils/h264Decoder';
 import { PageHeaderBanner, PageStatusBanner } from './PageBannerFooter';
 import { QrCodeBox } from './QrCodeBox';
 import { ScreenControlSurface } from './ScreenControlSurface';
@@ -91,24 +100,53 @@ interface RemoteDashboardViewProps {
   remoteSlots?: RemoteConnectionState[];
   activeRemoteSlot?: number;
   slotScreenFrames?: (string | null)[];
+  slotVideoDimensions?: SlotVideoDimensions[];
   latestScreenFrame?: string | null;
   hostDiscoverable: boolean;
   hostPort: number | null;
   hostPin?: string;
   hostPairingQrUri?: string | null;
+  hostSharingScreen?: boolean;
+  hostStreamStats?: {
+    fps: number;
+    width: number;
+    height: number;
+    mode: 'screen' | 'window' | 'workspace' | null;
+  };
+  hostActiveClient?: HostClientInfo | null;
+  onStartHostScreenShare?: (mode?: 'screen' | 'window' | 'workspace') => void;
+  onStopHostScreenShare?: () => void;
+  onRegisterSlotCanvas?: (slotIndex: number, canvas: HTMLCanvasElement) => void;
+  onUnregisterSlotCanvas?: (slotIndex: number, canvas: HTMLCanvasElement) => void;
+  onCaptureSlotScreenshot?: (slotIndex: number) => string | null;
   localIpv4?: string;
   onToggleHostDiscoverable?: (discoverable: boolean) => Promise<void> | void;
   onRotateHostPin?: () => Promise<void> | void;
+  capabilities?: DesktopCapabilitiesInfo | null;
   localFiles: RemoteFileEntry[];
   localPath: string;
+  localFileMeta?: {
+    rootLabel: string;
+    fileRootPath: string;
+    fileAccessScope: PcFileAccessScope;
+    quickRoots: DesktopQuickRoot[];
+  } | null;
   remoteFiles: RemoteFileEntry[];
   remotePath: string;
+  remoteFileMeta?: {
+    rootLabel: string;
+    isInternalStorage: boolean;
+    freeBytes: number | null;
+    totalBytes: number | null;
+    error: string | null;
+  } | null;
   filePreview: FilePreviewData | null;
   remoteFilePreview: FilePreviewData | null;
   installedApps: InstalledAppSummary[];
   screenTimePolicy: ScreenTimePolicy;
   recordings: AudioRecordingItem[];
   audioState: RemoteAudioState;
+  micStream?: MicStreamState;
   protocolLogs: ProtocolLogEntry[];
   onRescanLan: () => void;
   onAutoConnectLan?: (options?: { slotIndex?: number; connectAll?: boolean }) => Promise<void> | void;
@@ -157,11 +195,22 @@ interface RemoteDashboardViewProps {
   onPushLocalFileToRemote: (relPath: string) => void;
   onToggleRemoteAudio: (enabled: boolean, source: AudioSourceMode) => void;
   onSetAudioMuted: (muted: boolean) => void;
+  onStartMicStream?: (targetMode?: number) => void;
+  onStopMicStream?: () => void;
+  onToggleMicMuted?: () => void;
   onRefreshRecordings: () => void;
   onUploadRecording: (blob: Blob, filename: string) => Promise<void>;
   onDeleteRecording: (name: string) => void;
   onSaveScreenTime: (policy: ScreenTimePolicy) => void;
   onSendControl: (payload: Record<string, unknown>, slotIndex?: number) => void;
+  onRequestStreamControl?: (
+    slotIndex: number,
+    opts?: {
+      requestKeyframe?: boolean;
+      preferFastUiMirror?: boolean;
+      requestHighFpsCapture?: boolean;
+    }
+  ) => void;
   onSendSystemAction: (action: SystemActionType, slotIndex?: number) => void;
   onClearProtocolLogs: () => void;
 }
@@ -180,24 +229,37 @@ export function RemoteDashboardView({
   remoteSlots,
   activeRemoteSlot = 0,
   slotScreenFrames,
+  slotVideoDimensions,
   latestScreenFrame = null,
   hostDiscoverable,
   hostPort,
   hostPin,
   hostPairingQrUri,
+  hostSharingScreen = false,
+  hostStreamStats,
+  hostActiveClient = null,
+  onStartHostScreenShare,
+  onStopHostScreenShare,
+  onRegisterSlotCanvas,
+  onUnregisterSlotCanvas,
+  onCaptureSlotScreenshot,
   localIpv4,
   onToggleHostDiscoverable,
   onRotateHostPin,
+  capabilities = null,
   localFiles,
   localPath,
+  localFileMeta = null,
   remoteFiles,
   remotePath,
+  remoteFileMeta = null,
   filePreview,
   remoteFilePreview,
   installedApps,
   screenTimePolicy,
   recordings,
   audioState,
+  micStream,
   protocolLogs,
   onRescanLan,
   onAutoConnectLan,
@@ -232,11 +294,15 @@ export function RemoteDashboardView({
   onPushLocalFileToRemote,
   onToggleRemoteAudio,
   onSetAudioMuted,
+  onStartMicStream,
+  onStopMicStream,
+  onToggleMicMuted,
   onRefreshRecordings,
   onUploadRecording,
   onDeleteRecording,
   onSaveScreenTime,
   onSendControl,
+  onRequestStreamControl,
   onSendSystemAction,
   onClearProtocolLogs,
 }: RemoteDashboardViewProps) {
@@ -816,7 +882,7 @@ export function RemoteDashboardView({
                 </div>
               </div>
 
-              {/* Quick Connect Actions (Auto-Connect & QR only) */}
+              {/* Quick Connect Actions (Auto-Connect, Display Share & QR) */}
               <div className="flex flex-wrap items-center gap-2">
                 {onAutoConnectLan && (
                   <button
@@ -832,6 +898,52 @@ export function RemoteDashboardView({
                     <Wifi className="w-3.5 h-3.5" />
                     {screenLayout === 'quad' ? 'Connect All 4' : 'Tap to Connect'}
                   </button>
+                )}
+
+                {onStartHostScreenShare && onStopHostScreenShare && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        hostSharingScreen
+                          ? onStopHostScreenShare()
+                          : onStartHostScreenShare('screen')
+                      }
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
+                        hostSharingScreen
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'wl-btn-secondary'
+                      }`}
+                      title={
+                        hostActiveClient
+                          ? `Controller connected: ${hostActiveClient.deviceName}`
+                          : 'Share this desktop display to connected Android/Desktop viewers'
+                      }
+                    >
+                      <MonitorUp className="w-3.5 h-3.5" />
+                      {hostSharingScreen
+                        ? hostStreamStats && hostStreamStats.fps > 0
+                          ? `Sharing ${hostStreamStats.fps} fps · Stop`
+                          : 'Sharing Display · Stop'
+                        : 'Share My Display'}
+                    </button>
+                    {!hostSharingScreen && (
+                      <button
+                        type="button"
+                        onClick={() => onStartHostScreenShare('window')}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                        title="Share a single full OS window at unthrottled 30 FPS"
+                      >
+                        Full Window
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {hostActiveClient && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-mono rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 whitespace-nowrap shrink-0">
+                    Controller: {hostActiveClient.deviceName}
+                  </span>
                 )}
 
                 <button
@@ -874,6 +986,10 @@ export function RemoteDashboardView({
                   slotIndex={activeRemoteSlot}
                   slotState={activeSlotState}
                   screenFrame={frames[activeRemoteSlot]}
+                  videoDimensions={slotVideoDimensions?.[activeRemoteSlot]}
+                  onRegisterCanvas={onRegisterSlotCanvas}
+                  onUnregisterCanvas={onUnregisterSlotCanvas}
+                  onCaptureScreenshot={onCaptureSlotScreenshot}
                   touchMode={preferences.defaultTouchMode}
                   discoveredPeers={discoveredPeers}
                   lanScanning={lanScanning}
@@ -883,6 +999,13 @@ export function RemoteDashboardView({
                   onSubmitPin={(pin, idx) => onSubmitPin(pin, trustDuration, idx)}
                   onDisconnect={(idx) => onDisconnect(idx)}
                   onSendInput={(payload, idx) => onSendControl(payload, idx)}
+                  onRequestStream={(idx, preferFastUiMirror) =>
+                    onRequestStreamControl?.(idx, {
+                      requestKeyframe: true,
+                      requestHighFpsCapture: true,
+                      ...(preferFastUiMirror ? { preferFastUiMirror: true } : {}),
+                    })
+                  }
                   onSendSystemAction={(action, idx) => onSendSystemAction(action, idx)}
                   onOpenFullscreen={(idx) => {
                     onSelectRemoteSlot?.(idx);
@@ -902,6 +1025,10 @@ export function RemoteDashboardView({
                     slotIndex={slotIdx}
                     slotState={slots[slotIdx]}
                     screenFrame={frames[slotIdx]}
+                    videoDimensions={slotVideoDimensions?.[slotIdx]}
+                    onRegisterCanvas={onRegisterSlotCanvas}
+                    onUnregisterCanvas={onUnregisterSlotCanvas}
+                    onCaptureScreenshot={onCaptureSlotScreenshot}
                     touchMode={preferences.defaultTouchMode}
                     discoveredPeers={discoveredPeers}
                     lanScanning={lanScanning}
@@ -915,6 +1042,13 @@ export function RemoteDashboardView({
                     onSubmitPin={(pin, idx) => onSubmitPin(pin, trustDuration, idx)}
                     onDisconnect={(idx) => onDisconnect(idx)}
                     onSendInput={(payload, idx) => onSendControl(payload, idx)}
+                    onRequestStream={(idx, preferFastUiMirror) =>
+                      onRequestStreamControl?.(idx, {
+                        requestKeyframe: true,
+                        requestHighFpsCapture: true,
+                        ...(preferFastUiMirror ? { preferFastUiMirror: true } : {}),
+                      })
+                    }
                     onSendSystemAction={(action, idx) => onSendSystemAction(action, idx)}
                   />
                 ))}
@@ -1035,8 +1169,37 @@ export function RemoteDashboardView({
 
             {/* Path Readout & Refresh */}
             <div className="flex items-center gap-2 text-xs font-mono text-slate-500 dark:text-slate-400">
+              <select
+                value={
+                  localFileMeta?.fileAccessScope ??
+                  preferences.pcFileAccessScope ??
+                  'HOME_DIRECTORY'
+                }
+                onChange={(e) =>
+                  onUpdatePreferences({
+                    pcFileAccessScope: e.target.value as PcFileAccessScope,
+                  })
+                }
+                aria-label="PC file access scope"
+                className="px-2.5 py-1 text-[11px] font-sans font-semibold rounded-lg wl-btn-secondary whitespace-nowrap shrink-0 bg-white dark:bg-[#0D182E] text-slate-900 dark:text-white border border-slate-200 dark:border-[#1E3256]"
+                title="Switch between Full System (/), PC Home (~), and ~/.wifilink/shared"
+              >
+                <option value="FULL_SYSTEM">Scope: Full System (/)</option>
+                <option value="HOME_DIRECTORY">Scope: Home (~)</option>
+                <option value="SHARED_ONLY">Scope: Shared Only</option>
+              </select>
               <span className="truncate max-w-[240px]">
-                ~/.wifilink/shared/{localPath}
+                {(() => {
+                  const scope =
+                    localFileMeta?.fileAccessScope ??
+                    preferences.pcFileAccessScope ??
+                    'HOME_DIRECTORY';
+                  if (scope === 'FULL_SYSTEM') return `/${localPath}`;
+                  if (scope === 'SHARED_ONLY') {
+                    return `~/.wifilink/shared${localPath ? `/${localPath}` : ''}`;
+                  }
+                  return `~${localPath ? `/${localPath}` : ''}`;
+                })()}
               </span>
               {localPath && (
                 <button
@@ -1145,10 +1308,25 @@ export function RemoteDashboardView({
                   <Monitor className="w-5 h-5 text-slate-500 dark:text-slate-300 shrink-0" />
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      Desktop Internal Storage
+                      {localFileMeta?.rootLabel || 'Desktop Internal Storage'}
                     </h2>
                     <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                      ~/.wifilink/shared/{localPath}
+                      {(() => {
+                        const scope =
+                          localFileMeta?.fileAccessScope ??
+                          preferences.pcFileAccessScope ??
+                          'HOME_DIRECTORY';
+                        if (scope === 'SHARED_ONLY') {
+                          return `~/.wifilink/shared${localPath ? `/${localPath}` : ''}`;
+                        }
+                        if (scope === 'FULL_SYSTEM') {
+                          const rootBase = localFileMeta?.fileRootPath || '/';
+                          return rootBase === '/'
+                            ? `/${localPath}`
+                            : `${rootBase}${localPath ? `/${localPath}` : ''}`;
+                        }
+                        return `${localFileMeta?.fileRootPath || '~'}${localPath ? `/${localPath}` : ''}`;
+                      })()}
                     </p>
                   </div>
                 </div>
@@ -1171,6 +1349,28 @@ export function RemoteDashboardView({
                   </button>
                 </div>
               </div>
+
+              {(localFileMeta?.quickRoots || capabilities?.quickRoots || []).length > 1 && (
+                <div className="px-3 py-1.5 border-b border-slate-100 dark:border-[#162742] bg-slate-50/60 dark:bg-[#091224] flex flex-wrap items-center gap-1.5 shrink-0">
+                  {(localFileMeta?.quickRoots || capabilities?.quickRoots || []).map((qr) => {
+                    const active = localPath === qr.relativePath;
+                    return (
+                      <button
+                        key={qr.label}
+                        type="button"
+                        onClick={() => onRefreshFiles(qr.relativePath)}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#2B82FF] text-white'
+                            : 'bg-white dark:bg-[#0F1B33] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#1E3256] hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {qr.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Search, Filter & View Controls */}
               <div className="wl-pane-toolbar">
@@ -1562,27 +1762,29 @@ export function RemoteDashboardView({
                   <Smartphone className="w-5 h-5 text-slate-500 dark:text-slate-300 shrink-0" />
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      Remote Device Internal Storage
+                      {remoteFileMeta?.rootLabel || 'Remote Device Internal Storage'}
                     </h2>
                     <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
                       {isRemoteConnected && remoteState.status === 'CONNECTED'
-                        ? `/storage/emulated/0${remotePath ? `/${remotePath}` : ''}`
+                        ? `${remoteFileMeta?.isInternalStorage === false ? '~' : '/storage/emulated/0'}${remotePath ? `/${remotePath}` : ''}`
                         : '/storage/emulated/0'}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {isRemoteConnected && (
-                    <button
-                      type="button"
-                      onClick={() => setShowRemoteFolderComposer((v) => !v)}
-                      className="p-2 rounded-lg wl-btn-icon"
-                      aria-label="New folder on remote device"
-                      title="New folder on remote device"
-                    >
-                      <FolderPlus className="w-4 h-4" />
-                    </button>
-                  )}
+                  {isRemoteConnected &&
+                    remoteState.status === 'CONNECTED' &&
+                    remoteState.metrics.peerPlatform === 'DESKTOP' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowRemoteFolderComposer((v) => !v)}
+                        className="p-2 rounded-lg wl-btn-icon"
+                        aria-label="New folder on remote device"
+                        title="New folder on remote device"
+                      >
+                        <FolderPlus className="w-4 h-4" />
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1700,6 +1902,13 @@ export function RemoteDashboardView({
                   </button>
                 </div>
               </div>
+
+              {isRemoteConnected && remoteFileMeta?.error && (
+                <div className="px-4 py-2 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800/50 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-300">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{remoteFileMeta.error}</span>
+                </div>
+              )}
 
               {/* Remote File Table / Empty Standby State */}
               <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
@@ -2068,6 +2277,42 @@ export function RemoteDashboardView({
             {/* Top Action Toolbar */}
             <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
+                {onStartMicStream && onStopMicStream && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => (micStream?.active ? onStopMicStream() : onStartMicStream(0))}
+                      className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
+                        micStream?.active
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'wl-btn-primary'
+                      }`}
+                    >
+                      {micStream?.active ? (
+                        <MicOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Mic className="w-3.5 h-3.5" />
+                      )}
+                      {micStream?.active ? 'Stop Live Mic' : 'Send Live Mic'}
+                    </button>
+
+                    {micStream?.active && onToggleMicMuted && (
+                      <button
+                        type="button"
+                        onClick={onToggleMicMuted}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
+                      >
+                        {micStream.muted ? (
+                          <MicOff className="w-3.5 h-3.5 text-amber-500" />
+                        ) : (
+                          <Mic className="w-3.5 h-3.5 text-emerald-500" />
+                        )}
+                        {micStream.muted ? 'Mic Muted' : 'Mute Mic'}
+                      </button>
+                    )}
+                  </>
+                )}
+
                 {isRecording ? (
                   <button
                     type="button"
@@ -2081,7 +2326,7 @@ export function RemoteDashboardView({
                   <button
                     type="button"
                     onClick={startDesktopRecording}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-primary whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                   >
                     <Mic className="w-3.5 h-3.5" />
                     Record Audio Clip
@@ -2090,7 +2335,7 @@ export function RemoteDashboardView({
 
                 <button
                   type="button"
-                  disabled={!isRemoteConnected}
+                  disabled={!isRemoteConnected && !hostActiveClient}
                   onClick={() => onToggleRemoteAudio(!audioState.enabled, audioState.source)}
                   className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl disabled:opacity-40 whitespace-nowrap shrink-0 ${
                     audioState.enabled ? 'bg-red-600 text-white hover:bg-red-700' : 'wl-btn-secondary'
@@ -2106,7 +2351,7 @@ export function RemoteDashboardView({
                   className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl wl-btn-secondary whitespace-nowrap shrink-0"
                 >
                   {audioState.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  {audioState.muted ? 'Muted' : 'Mute'}
+                  {audioState.muted ? 'Output Muted' : 'Mute Output'}
                 </button>
               </div>
 
@@ -2124,33 +2369,98 @@ export function RemoteDashboardView({
             </div>
 
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch overflow-hidden">
-              {/* Left Pane: Remote Device Audio Stream */}
+              {/* Left Pane: Live Microphone & Remote Audio Stream */}
               <section className="lg:col-span-5 wl-pane h-full min-h-0">
                 <div className="wl-pane-header">
                   <div className="flex items-center gap-3 min-w-0">
                     <Headphones className="w-5 h-5 text-blue-600 dark:text-[#38BDF8] shrink-0" />
                     <div className="min-w-0">
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        Remote Device Audio Stream
+                        Live Audio &amp; Microphone Bridge
                       </h2>
                       <p className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        PCM {audioState.sampleRateHz} Hz · {isRemoteConnected ? 'Link Active' : 'Offline'}
+                        PCM {audioState.sampleRateHz} Hz · {isRemoteConnected || hostActiveClient ? 'Link Active' : 'Standby'}
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    disabled={!isRemoteConnected}
+                    disabled={!isRemoteConnected && !hostActiveClient}
                     onClick={() => onToggleRemoteAudio(!audioState.enabled, audioState.source)}
                     className="px-3 py-1.5 text-xs rounded-lg wl-btn-contrast disabled:opacity-40 shrink-0"
                   >
-                    {audioState.enabled ? 'Stop Stream' : 'Start Stream'}
+                    {audioState.enabled ? 'Stop Listen' : 'Listen'}
                   </button>
                 </div>
 
-                <div className="p-4 space-y-4 flex-1">
-                  <div className="flex items-center justify-between text-xs pb-3 border-b border-slate-100 dark:border-[#1E293B]">
-                    <span className="text-slate-500 dark:text-slate-400">Bridge Status</span>
+                <div className="p-4 space-y-3.5 flex-1 min-h-0 overflow-y-auto">
+                  {/* Live Desktop Microphone Stream Card */}
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-[#1E3256] bg-slate-50/70 dark:bg-[#081224] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                          Desktop Microphone Stream (getUserMedia)
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {micStream?.active
+                            ? micStream.muted
+                              ? 'Muted (paused frames)'
+                              : `Streaming ${micStream.sampleRateHz} Hz Mono PCM`
+                            : 'Idle · Ready to capture'}
+                        </p>
+                      </div>
+                      {onStartMicStream && onStopMicStream && (
+                        <button
+                          type="button"
+                          onClick={() => (micStream?.active ? onStopMicStream() : onStartMicStream(0))}
+                          className={`px-2.5 py-1 text-xs font-semibold rounded-lg shrink-0 ${
+                            micStream?.active
+                              ? 'bg-red-600 text-white hover:bg-red-700'
+                              : 'wl-btn-primary'
+                          }`}
+                        >
+                          {micStream?.active ? 'Stop Mic' : 'Start Mic'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-[#13223D] overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-75"
+                        style={{ width: `${Math.round((micStream?.level || 0) * 100)}%` }}
+                      />
+                    </div>
+
+                    {onStartMicStream && (
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => onStartMicStream(3)}
+                          className="text-blue-600 dark:text-[#60A5FA] hover:underline font-medium"
+                        >
+                          Test Loopback Monitor
+                        </button>
+                        {micStream?.active && onToggleMicMuted && (
+                          <button
+                            type="button"
+                            onClick={onToggleMicMuted}
+                            className="text-slate-600 dark:text-slate-300 hover:underline font-medium"
+                          >
+                            {micStream.muted ? 'Unmute Mic' : 'Mute Mic'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {micStream?.error && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5">
+                        {micStream.error}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs pb-2 border-b border-slate-100 dark:border-[#1E293B]">
+                    <span className="text-slate-500 dark:text-slate-400">Remote Receive Status</span>
                     <span
                       className={
                         audioState.enabled
@@ -2158,24 +2468,37 @@ export function RemoteDashboardView({
                           : 'text-slate-600 dark:text-slate-300'
                       }
                     >
-                      {isRemoteConnected
+                      {isRemoteConnected || hostActiveClient
                         ? audioState.enabled
-                          ? `Streaming (${audioState.source === 'MICROPHONE' ? 'Mic' : 'Device Audio'})`
+                          ? `Receiving (${audioState.source === 'MICROPHONE' ? 'Mic' : 'Device Audio'})`
                           : 'Standby'
-                        : 'Connect a peer to stream remote audio'}
+                        : 'Connect a peer to receive remote audio'}
                     </span>
                   </div>
 
+                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-[#13223D] overflow-hidden">
+                    <div
+                      className="h-full bg-[#38BDF8] transition-all duration-75"
+                      style={{ width: `${Math.round((audioState.liveLevel || 0) * 100)}%` }}
+                    />
+                  </div>
+
+                  {audioState.error && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5">
+                      {audioState.error}
+                    </p>
+                  )}
+
                   <div className="space-y-1.5">
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Audio Capture Source
+                      Remote Capture Source
                     </span>
                     <div className="grid grid-cols-2 gap-2">
                       {(['DEVICE_PLAYBACK', 'MICROPHONE'] as AudioSourceMode[]).map((src) => (
                         <button
                           key={src}
                           type="button"
-                          disabled={!isRemoteConnected}
+                          disabled={!isRemoteConnected && !hostActiveClient}
                           onClick={() => onToggleRemoteAudio(audioState.enabled, src)}
                           className={`px-3 py-2 text-xs font-semibold rounded-xl transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 ${
                             audioState.source === src ? 'wl-btn-primary' : 'wl-btn-secondary'

@@ -19,6 +19,8 @@ export const WIRE_MAGIC = 0x574c; // "WL"
 export const TYPE_CONTROL = 0x01;
 export const TYPE_VIDEO = 0x02;
 export const TYPE_AUDIO = 0x03;
+export const FLAG_KEYFRAME = 1 << 0;
+export const FLAG_JPEG_IMAGE = 1 << 16; // 0x10000 matching Android VideoFramePacket.FLAG_JPEG_IMAGE
 export const MAX_PACKET_BYTES = 8 * 1024 * 1024;
 
 export const TRUST_DURATIONS_MS: Record<TrustDurationKey, number | null> = {
@@ -342,6 +344,22 @@ export function encodeVideoPacket(
   return Buffer.concat([header, nalBytes]);
 }
 
+export function encodeAudioPacket(
+  ptsUs: bigint,
+  sampleRateHz: number,
+  channels: number,
+  pcmBytes: Buffer
+): Buffer {
+  const header = Buffer.alloc(20);
+  header.writeUInt16BE(WIRE_MAGIC, 0);
+  header.writeUInt8(TYPE_AUDIO, 2);
+  header.writeBigInt64BE(ptsUs, 3);
+  header.writeUInt32BE(Math.max(8000, Math.round(sampleRateHz)), 11);
+  header.writeUInt8(Math.max(1, Math.min(2, channels)), 15);
+  header.writeUInt32BE(pcmBytes.length, 16);
+  return Buffer.concat([header, pcmBytes]);
+}
+
 export type ParsedWirePacket =
   | { kind: 'control'; message: Record<string, unknown> }
   | {
@@ -469,6 +487,8 @@ export class LocalDataStore {
         autoHostOnLan: true,
         autoApproveSameLan: true,
         themePreference: 'DARK',
+        pcFileAccessScope: 'HOME_DIRECTORY',
+        osControlEnabled: true,
       },
       screenTimePolicy: {
         dailyLimitMinutes: 120,

@@ -2,7 +2,11 @@ import {
   Cast,
   Check,
   Copy,
+  FolderOpen,
+  Keyboard,
+  Monitor,
   MonitorUp,
+  MousePointer,
   Power,
   QrCode,
   RefreshCw,
@@ -12,7 +16,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { HostStateSnapshot } from '../hooks/useWiFiLinkApp';
-import type { DesktopIdentityInfo, TrustDurationKey } from '../types';
+import type {
+  DesktopCapabilitiesInfo,
+  DesktopIdentityInfo,
+  TrustDurationKey,
+} from '../types';
 import { formatClockTime } from '../utils/format';
 import { PageHeaderBanner, PageStatusBanner } from './PageBannerFooter';
 import { QrCodeBox } from './QrCodeBox';
@@ -24,14 +32,25 @@ interface HostViewProps {
   defaultTrustDuration: TrustDurationKey;
   autoHostOnLan: boolean;
   hostState: HostStateSnapshot;
+  capabilities?: DesktopCapabilitiesInfo | null;
+  hostStreamStats?: {
+    fps: number;
+    width: number;
+    height: number;
+    mode: 'screen' | 'window' | 'workspace' | null;
+  };
+  captureError?: string | null;
   onToggleDiscoverable: (discoverable: boolean) => void;
   onToggleAutoHost: (autoHost: boolean) => void;
   onRotatePin: () => void;
   onApprovePairing: (duration: TrustDurationKey) => void;
   onDenyPairing: () => void;
   onSetScreenSharing: (sharing: boolean) => void;
+  onStartScreenShare?: (mode?: 'screen' | 'window' | 'workspace') => void;
+  onStopScreenShare?: () => void;
+  onToggleNativeScreenShare?: (sharing: boolean) => void;
   onEmergencyStop: () => void;
-  onSendScreenFrame: (dataUrl: string) => void;
+  onSendScreenFrame: (dataUrl: string, width?: number, height?: number) => void;
 }
 
 export function HostView({
@@ -41,20 +60,28 @@ export function HostView({
   defaultTrustDuration,
   autoHostOnLan,
   hostState,
+  capabilities = null,
+  hostStreamStats,
+  captureError: externalCaptureError = null,
   onToggleDiscoverable,
   onToggleAutoHost,
   onRotatePin,
   onApprovePairing,
   onDenyPairing,
   onSetScreenSharing,
+  onStartScreenShare,
+  onStopScreenShare,
+  onToggleNativeScreenShare,
   onEmergencyStop,
   onSendScreenFrame,
 }: HostViewProps) {
   const [copiedUri, setCopiedUri] = useState(false);
   const [selectedTrust, setSelectedTrust] = useState<TrustDurationKey>(defaultTrustDuration);
-  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [localCaptureError, setLocalCaptureError] = useState<string | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const intervalRef = useRef<number | null>(null);
+
+  const captureError = externalCaptureError || localCaptureError;
 
   useEffect(() => {
     setSelectedTrust(defaultTrustDuration);
@@ -78,15 +105,19 @@ export function HostView({
     return () => stopLocalCapture();
   }, [hostState.sharingScreen]);
 
-  const handleStartScreenShare = async () => {
-    setCaptureError(null);
+  const handleStartScreenShare = async (mode: 'screen' | 'window' | 'workspace' = 'screen') => {
+    if (onStartScreenShare) {
+      onStartScreenShare(mode);
+      return;
+    }
+    setLocalCaptureError(null);
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      setCaptureError('Screen capture is unavailable in this browser context.');
+      setLocalCaptureError('Screen capture is unavailable in this browser context.');
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 10, max: 15 } },
+        video: { frameRate: { ideal: 30, max: 60 } },
         audio: false,
       });
       streamRef.current = stream;
@@ -107,15 +138,15 @@ export function HostView({
 
       intervalRef.current = window.setInterval(() => {
         if (!ctx || video.videoWidth === 0) return;
-        const w = Math.min(960, video.videoWidth);
-        const h = Math.round((w / video.videoWidth) * video.videoHeight);
+        const w = Math.min(1280, video.videoWidth);
+        const h = Math.max(2, Math.round((w / video.videoWidth) * video.videoHeight));
         canvas.width = w;
         canvas.height = h;
         ctx.drawImage(video, 0, 0, w, h);
-        onSendScreenFrame(canvas.toDataURL('image/jpeg', 0.68));
-      }, 220);
+        onSendScreenFrame(canvas.toDataURL('image/jpeg', 0.72), w, h);
+      }, 110);
     } catch (err) {
-      setCaptureError(err instanceof Error ? err.message : 'Screen capture cancelled.');
+      setLocalCaptureError(err instanceof Error ? err.message : 'Screen capture cancelled.');
     }
   };
 
@@ -343,31 +374,76 @@ export function HostView({
                 Screen Sharing &amp; Attached Client
               </h3>
             </div>
-            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-              {hostState.sharingScreen ? 'Streaming' : 'Idle'}
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+              {hostState.sharingScreen
+                ? hostStreamStats && hostStreamStats.fps > 0
+                  ? `${hostStreamStats.fps} fps · ${hostStreamStats.width}×${hostStreamStats.height}`
+                  : 'Streaming'
+                : 'Idle'}
             </span>
           </div>
 
           <div className="p-4 flex-1 min-h-0 overflow-y-auto flex flex-col justify-between gap-3">
             <div className="space-y-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {hostState.sharingScreen ? (
                   <button
                     type="button"
-                    onClick={() => onSetScreenSharing(false)}
+                    onClick={() => {
+                      if (hostState.nativeScreenSharing && onToggleNativeScreenShare) {
+                        onToggleNativeScreenShare(false);
+                      } else if (onStopScreenShare) {
+                        onStopScreenShare();
+                      } else {
+                        onSetScreenSharing(false);
+                      }
+                    }}
                     className="flex-1 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-secondary"
                   >
                     Stop Screen Share
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={handleStartScreenShare}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-contrast"
-                  >
-                    <MonitorUp className="w-3.5 h-3.5" />
-                    Share Desktop Screen
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleStartScreenShare('screen')}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-contrast"
+                    >
+                      <MonitorUp className="w-3.5 h-3.5" />
+                      Share Screen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStartScreenShare('window')}
+                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-secondary"
+                      title="Pick a single full OS window to share at unthrottled 30 FPS"
+                    >
+                      Full Window
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStartScreenShare('workspace')}
+                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-secondary"
+                      title="Share WiFiLink Workspace View even if OS capture is restricted"
+                    >
+                      Workspace
+                    </button>
+                    {onToggleNativeScreenShare && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleNativeScreenShare(true)}
+                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold rounded-xl wl-btn-secondary"
+                        title={
+                          capabilities?.osScreenCaptureAvailable
+                            ? `Stream full desktop directly via ${capabilities.screenBackend}`
+                            : 'Requires Linux X11/Wayland GUI display with ffmpeg or scrot'
+                        }
+                      >
+                        <Monitor className="w-3.5 h-3.5" />
+                        OS Display
+                      </button>
+                    )}
+                  </>
                 )}
 
                 <button
@@ -381,7 +457,79 @@ export function HostView({
               </div>
 
               {captureError && (
-                <p className="text-xs text-red-600 dark:text-red-400">{captureError}</p>
+                <p className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+                  {captureError}
+                </p>
+              )}
+
+              {/* PC Remote Access Capabilities Grid */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#081224] border border-slate-200 dark:border-[#1D3254] flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                    <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    Files
+                  </span>
+                  <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400 truncate">
+                    {capabilities?.fileAccessScope === 'FULL_SYSTEM'
+                      ? 'Full System (/)'
+                      : capabilities?.fileAccessScope === 'SHARED_ONLY'
+                      ? 'Shared'
+                      : 'Home (~)'}
+                  </span>
+                </div>
+                <div className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#081224] border border-slate-200 dark:border-[#1D3254] flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                    <Monitor className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    Screen
+                  </span>
+                  <span className="font-mono font-medium text-slate-900 dark:text-white truncate">
+                    {hostState.nativeScreenSharing
+                      ? 'Native OS'
+                      : capabilities?.osScreenCaptureAvailable
+                      ? 'OS + Web'
+                      : 'Web/Window'}
+                  </span>
+                </div>
+                <div className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#081224] border border-slate-200 dark:border-[#1D3254] flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                    <MousePointer className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    Pointer
+                  </span>
+                  <span
+                    className={`font-mono font-medium truncate ${
+                      capabilities?.osPointerAvailable && capabilities.osControlEnabled
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {capabilities?.osPointerAvailable && capabilities.osControlEnabled ? 'OS Cursor' : 'Tab UI'}
+                  </span>
+                </div>
+                <div className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#081224] border border-slate-200 dark:border-[#1D3254] flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                    <Keyboard className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    Keyboard
+                  </span>
+                  <span
+                    className={`font-mono font-medium truncate ${
+                      capabilities?.osKeyboardAvailable && capabilities.osControlEnabled
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {capabilities?.osKeyboardAvailable && capabilities.osControlEnabled ? 'OS Keys' : 'Tab UI'}
+                  </span>
+                </div>
+              </div>
+
+              {(capabilities?.pointerError || capabilities?.keyboardError || capabilities?.screenError) && (
+                <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2 space-y-1">
+                  {capabilities.pointerError && <p>Pointer: {capabilities.pointerError}</p>}
+                  {capabilities.keyboardError && capabilities.keyboardError !== capabilities.pointerError && (
+                    <p>Keyboard: {capabilities.keyboardError}</p>
+                  )}
+                  {capabilities.screenError && <p>Screen: {capabilities.screenError}</p>}
+                </div>
               )}
 
               <div className="pt-3 border-t border-slate-100 dark:border-[#162742] space-y-2">

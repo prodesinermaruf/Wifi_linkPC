@@ -13,8 +13,11 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   buildPairingQrUri,
   constantTimePinEquals,
+  encodeAudioPacket,
   encodeControlPacket,
+  encodeVideoPacket,
   evaluateTrustStatus,
+  FLAG_JPEG_IMAGE,
   generateSixDigitPin,
   hashPassword,
   loadOrCreateDesktopIdentity,
@@ -36,10 +39,17 @@ import {
   generateDesktopArtifact,
   type DesktopArtifactId,
 } from './server/desktopPackager.ts';
+import {
+  dispatchOsInput,
+  getDesktopCapabilities,
+  NativeOsScreenController,
+  type OsInputEvent,
+} from './server/desktopControl.ts';
 import type {
   AudioRecordingItem,
   AudioSourceMode,
   ConnectionHistoryRecord,
+  DesktopCapabilitiesInfo,
   DesktopPreferences,
   DevicePlatform,
   DiscoveredPeer,
@@ -47,11 +57,13 @@ import type {
   IncomingPairingRequest,
   InstalledAppSummary,
   NetworkInterfaceDetail,
+  PcFileAccessScope,
   ProtocolLogEntry,
   RemoteConnectionState,
   RemoteFileEntry,
   ScreenTimePolicy,
   SessionMetrics,
+  SpecialKeyName,
   SpeedTestRecord,
   SystemActionType,
   TrustDurationKey,
@@ -64,7 +76,8 @@ const currentDir =
     : path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT) || 3000;
-const CONFIG_DIR = path.join(os.homedir(), '.wifilink');
+const HOME_ROOT = path.resolve(os.homedir());
+const CONFIG_DIR = path.join(HOME_ROOT, '.wifilink');
 const SHARED_ROOT = path.join(CONFIG_DIR, 'shared');
 const RECORDINGS_DIR = path.join(CONFIG_DIR, 'recordings');
 fs.mkdirSync(SHARED_ROOT, { recursive: true });
@@ -73,6 +86,65 @@ fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
 const defaultDeviceName = os.hostname() || 'WiFiLink Desktop';
 const identity = loadOrCreateDesktopIdentity(CONFIG_DIR);
 const store = new LocalDataStore(CONFIG_DIR, defaultDeviceName);
+const nativeOsScreen = new NativeOsScreenController();
+
+function getActiveFileScope(): PcFileAccessScope {
+  const raw = store.state.preferences.pcFileAccessScope;
+  if (raw === 'FULL_SYSTEM') return 'FULL_SYSTEM';
+  if (raw === 'SHARED_ONLY') return 'SHARED_ONLY';
+  return 'HOME_DIRECTORY';
+}
+
+function getActiveFileRoot(): string {
+  const scope = getActiveFileScope();
+  if (scope === 'FULL_SYSTEM') return path.parse(HOME_ROOT).root || '/';
+  if (scope === 'SHARED_ONLY') return path.resolve(SHARED_ROOT);
+  return HOME_ROOT;
+}
+
+function getActiveFileRootLabel(): string {
+  const scope = getActiveFileScope();
+  if (scope === 'FULL_SYSTEM') return `Full System (${path.parse(HOME_ROOT).root || '/'})`;
+  if (scope === 'SHARED_ONLY') return '~/.wifilink/shared';
+  return `PC Home (${HOME_ROOT})`;
+}
+
+function isPathInsideRoot(candidate: string, root: string): boolean {
+  const resolvedCandidate = path.resolve(candidate);
+  const resolvedRoot = path.resolve(root);
+  if (resolvedCandidate === resolvedRoot) return true;
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+  return resolvedCandidate.startsWith(rootPrefix);
+}
+
+async function getCurrentCapabilities(forceRefresh = false): Promise<DesktopCapabilitiesInfo> {
+  return getDesktopCapabilities({
+    fileAccessScope: getActiveFileScope(),
+    homeDir: HOME_ROOT,
+    sharedDir: SHARED_ROOT,
+    osControlEnabled: store.state.preferences.osControlEnabled !== false,
+    nativeScreenSharing: nativeOsScreen.isActive(),
+    forceRefresh,
+  });
+}
+
+function isOsControlEnabled(): boolean {
+  return store.state.preferences.osControlEnabled !== false;
+}
+
+let lastOsInputErrorLoggedAtMs = 0;
+async function dispatchOsInputWithLog(event: OsInputEvent) {
+  const res = await dispatchOsInput(event, isOsControlEnabled());
+  if (!res.ok && res.error && event.kind !== 'cursor_move') {
+    const now = Date.now();
+    if (now - lastOsInputErrorLoggedAtMs > 2500) {
+      lastOsInputErrorLoggedAtMs = now;
+      addProtocolLog('IN', 'WS_RELAY', 'os_input_error', res.error);
+      broadcastWs('host:input_error', { error: res.error, kind: event.kind, timestampMs: now });
+    }
+  }
+  return res;
+}
 
 // Seed sample desktop installed apps metadata for App Management / Screen Time UI when querying local node
 const DESKTOP_APPS: InstalledAppSummary[] = [
@@ -94,6 +166,35 @@ let hostActiveClient: HostClientInfo | null = null;
 let incomingPairingRequest: IncomingPairingRequest | null = null;
 let pendingApprovalResolver: ((duration: TrustDurationKey | null) => void) | null = null;
 let hostSessionStartedAtMs: number | null = null;
+let lastHostScreenFrame: {
+  jpegBuffer: Buffer;
+  width: number;
+  height: number;
+  ptsUs: bigint;
+} | null = null;
+
+function parseJpegDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) break;
+    const marker = buf[offset + 1];
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+    // SOF0..SOF2 markers hold height/width at offset+5..8
+    if (marker >= 0xc0 && marker <= 0xc3 && segLen >= 7) {
+      const height = buf.readUInt16BE(offset + 5);
+      const width = buf.readUInt16BE(offset + 7);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    offset += 2 + segLen;
+  }
+  return null;
+}
 
 // Controller Mode state (4 simultaneous TLS WireProtocol / WebSocket Relay slots: 0..3)
 const MAX_REMOTE_SLOTS = 4;
@@ -120,6 +221,9 @@ interface ControllerSlotInternal {
   targetPeer: ControllerSlotTarget | null;
   lastErrorAtMs: number;
   lastPairingTarget: Omit<ControllerSlotTarget, 'pin'> | null;
+  videoFrameTimestamps: number[];
+  videoByteSamples: { ts: number; bytes: number }[];
+  lastVideoMetricsSyncMs: number;
 }
 
 const controllerSlots: ControllerSlotInternal[] = Array.from(
@@ -133,6 +237,9 @@ const controllerSlots: ControllerSlotInternal[] = Array.from(
     targetPeer: null,
     lastErrorAtMs: 0,
     lastPairingTarget: null,
+    videoFrameTimestamps: [],
+    videoByteSamples: [],
+    lastVideoMetricsSyncMs: 0,
   })
 );
 
@@ -346,6 +453,128 @@ function broadcastWs(type: string, payload: unknown) {
   }
 }
 
+function broadcastWsBinary(buffer: Buffer) {
+  for (const ws of wsClients) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 4 * 1024 * 1024) {
+      ws.send(buffer, { binary: true });
+    }
+  }
+}
+
+function getPreferredStreamParams(): {
+  targetBitrateBps: number;
+  maxWidth: number;
+  maxHeight: number;
+} {
+  const preset = store.state.preferences.streamQualityPreset;
+  if (preset === 'LOW_LATENCY_720P') {
+    return { targetBitrateBps: 2_500_000, maxWidth: 960, maxHeight: 960 };
+  }
+  if (preset === 'CRISP_1080P') {
+    return { targetBitrateBps: 8_000_000, maxWidth: 1920, maxHeight: 1920 };
+  }
+  return { targetBitrateBps: 5_000_000, maxWidth: 1280, maxHeight: 1280 };
+}
+
+function handleIncomingHostScreenFrame(jpegBuffer: Buffer, widthInput?: number, heightInput?: number) {
+  if (jpegBuffer.length === 0) return;
+  const parsedDims = !widthInput || !heightInput ? parseJpegDimensions(jpegBuffer) : null;
+  const width =
+    typeof widthInput === 'number' && widthInput > 0
+      ? Math.round(widthInput)
+      : parsedDims?.width || 1280;
+  const height =
+    typeof heightInput === 'number' && heightInput > 0
+      ? Math.round(heightInput)
+      : parsedDims?.height || 720;
+  const ptsUs = BigInt(Date.now()) * 1000n;
+  lastHostScreenFrame = { jpegBuffer, width, height, ptsUs };
+
+  const becameSharing = !hostSharingScreen;
+  if (becameSharing) {
+    hostSharingScreen = true;
+    broadcastWs('host:state', getHostStateSnapshot());
+  }
+  if (hostActiveSocket && !hostActiveSocket.destroyed) {
+    if (becameSharing) {
+      hostActiveSocket.write(
+        encodeControlPacket({
+          type: 'stream_status',
+          active: true,
+          width,
+          height,
+          bitrateBps: getPreferredStreamParams().targetBitrateBps,
+          message: 'Desktop screen share active',
+        })
+      );
+    }
+    if (hostActiveSocket.writableLength <= 2 * 1024 * 1024) {
+      hostActiveSocket.write(
+        encodeVideoPacket(FLAG_JPEG_IMAGE, ptsUs, width, height, 0, jpegBuffer)
+      );
+    }
+  }
+}
+
+function handleIncomingMicAudioFrame(
+  targetMode: number,
+  sampleRateHz: number,
+  channels: number,
+  pcmBuffer: Buffer
+) {
+  if (pcmBuffer.length === 0) return;
+  const ptsUs = BigInt(Date.now()) * 1000n;
+  const wireAudio = encodeAudioPacket(ptsUs, sampleRateHz, channels, pcmBuffer);
+
+  // targetMode: 0 = both controller & host, 1 = controller->remote peer, 2 = host->attached controller, 3 = loopback test
+  if (targetMode === 0 || targetMode === 1) {
+    const activeSlot = getSlotOrFirstConnected(activeSlotIndex);
+    if (activeSlot.socket && !activeSlot.socket.destroyed && activeSlot.socket.writableLength <= 1024 * 1024) {
+      activeSlot.socket.write(wireAudio);
+    } else if (activeSlot.targetPeer) {
+      const mobile = wsMobilePeers.get(activeSlot.targetPeer.peerId);
+      if (mobile && mobile.ws.readyState === WebSocket.OPEN) {
+        mobile.ws.send(
+          JSON.stringify({
+            type: 'remote:audio_frame',
+            payload: {
+              sampleRateHz,
+              channels,
+              pcmBase64: pcmBuffer.toString('base64'),
+            },
+          })
+        );
+      }
+    }
+  }
+
+  if (targetMode === 0 || targetMode === 2) {
+    if (hostActiveSocket && !hostActiveSocket.destroyed && hostActiveSocket.writableLength <= 1024 * 1024) {
+      if (!hostStreamingAudio) {
+        hostStreamingAudio = true;
+        hostActiveSocket.write(
+          encodeControlPacket({
+            type: 'audio_status',
+            active: true,
+            source: 'MICROPHONE',
+            sampleRateHz,
+          })
+        );
+        broadcastWs('host:state', getHostStateSnapshot());
+      }
+      hostActiveSocket.write(wireAudio);
+    }
+  }
+
+  if (targetMode === 3) {
+    broadcastWs('remote:audio_frame', {
+      sampleRateHz,
+      channels,
+      pcmBase64: pcmBuffer.toString('base64'),
+    });
+  }
+}
+
 function addProtocolLog(
   direction: 'IN' | 'OUT',
   channel: 'TLS_WIRE' | 'WS_RELAY' | 'UDP_LAN',
@@ -404,6 +633,7 @@ function getHostStateSnapshot() {
     pin: hostPin,
     pairingQrUri: qrUri,
     sharingScreen: hostSharingScreen,
+    nativeScreenSharing: nativeOsScreen.isActive(),
     streamingAudio: hostStreamingAudio,
     activeClient: hostActiveClient,
     incomingPairing: incomingPairingRequest,
@@ -516,9 +746,9 @@ function resolveSafeSharedPath(relPath: string): string {
   const normalized = path.posix
     .normalize(raw)
     .replace(/^\/+/, '');
-  const base = path.resolve(SHARED_ROOT);
+  const base = getActiveFileRoot();
   const full = path.resolve(base, normalized === '.' ? '' : normalized);
-  if (full !== base && !full.startsWith(base + path.sep)) {
+  if (!isPathInsideRoot(full, base)) {
     throw new Error('Invalid shared storage path');
   }
   return full;
@@ -540,22 +770,45 @@ function resolveSafeRecordingPath(name: string): string {
 function listSharedDirectory(relPath: string): RemoteFileEntry[] {
   const targetDir = resolveSafeSharedPath(relPath);
   if (!fs.existsSync(targetDir)) return [];
-  const items = fs.readdirSync(targetDir, { withFileTypes: true });
-  return items
-    .map((entry) => {
+  let items: fs.Dirent[];
+  try {
+    items = fs.readdirSync(targetDir, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new Error(
+      code === 'EACCES' || code === 'EPERM'
+        ? `Permission denied reading ${targetDir}`
+        : `Cannot open directory ${targetDir}`
+    );
+  }
+  const cleanRelPrefix = String(relPath || '').replace(/^\/+|\/+$/g, '');
+  const results: RemoteFileEntry[] = [];
+  for (const entry of items) {
+    try {
       const fullPath = path.join(targetDir, entry.name);
-      const stat = fs.statSync(fullPath);
-      const nextRel = relPath ? `${relPath.replace(/\/+$/, '')}/${entry.name}` : entry.name;
-      return {
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        stat = fs.lstatSync(fullPath);
+      }
+      const isDir = stat.isDirectory();
+      const nextRel = cleanRelPrefix ? `${cleanRelPrefix}/${entry.name}` : entry.name;
+      results.push({
         name: entry.name,
         relativePath: nextRel,
-        isDirectory: entry.isDirectory(),
-        sizeBytes: entry.isDirectory() ? 0 : stat.size,
+        isDirectory: isDir,
+        sizeBytes: isDir ? 0 : stat.size,
         lastModifiedMs: stat.mtimeMs,
-        mimeType: entry.isDirectory() ? null : guessMimeType(entry.name),
-      };
-    })
-    .sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+        mimeType: isDir ? null : guessMimeType(entry.name),
+      });
+    } catch {
+      // Skip protected OS sockets / dangling symlinks cleanly
+    }
+  }
+  return results.sort(
+    (a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name)
+  );
 }
 
 function guessMimeType(fileName: string): string {
@@ -584,6 +837,8 @@ function stopHostTlsServer(reason = 'Host Mode stopped') {
   hostDiscoverable = false;
   hostSharingScreen = false;
   hostStreamingAudio = false;
+  lastHostScreenFrame = null;
+  nativeOsScreen.stop();
   if (hostActiveSocket) {
     try {
       hostActiveSocket.write(encodeControlPacket({ type: 'disconnect', reason }));
@@ -665,6 +920,14 @@ function startHostTlsServer(): Promise<number> {
           }
 
           for (const pkt of packets) {
+            if (pkt.kind === 'audio') {
+              broadcastWs('remote:audio_frame', {
+                sampleRateHz: pkt.sampleRateHz,
+                channels: pkt.channels,
+                pcmBase64: pkt.data.toString('base64'),
+              });
+              continue;
+            }
             if (pkt.kind !== 'control') continue;
             const msg = pkt.message;
             const msgType = String(msg.type || '');
@@ -874,12 +1137,24 @@ function startHostTlsServer(): Promise<number> {
                   encodeControlPacket({
                     type: 'stream_status',
                     active: hostSharingScreen,
-                    width: hostSharingScreen ? 1280 : 0,
-                    height: hostSharingScreen ? 720 : 0,
+                    width: hostSharingScreen ? lastHostScreenFrame?.width || 1280 : 0,
+                    height: hostSharingScreen ? lastHostScreenFrame?.height || 720 : 0,
                     bitrateBps: hostSharingScreen ? 4_000_000 : 0,
                     message: hostSharingScreen ? 'Desktop screen share active' : 'Desktop session connected',
                   })
                 );
+                if (hostSharingScreen && lastHostScreenFrame && socket.writableLength <= 2 * 1024 * 1024) {
+                  socket.write(
+                    encodeVideoPacket(
+                      FLAG_JPEG_IMAGE,
+                      lastHostScreenFrame.ptsUs,
+                      lastHostScreenFrame.width,
+                      lastHostScreenFrame.height,
+                      0,
+                      lastHostScreenFrame.jpegBuffer
+                    )
+                  );
+                }
               }
             } else if (msgType === 'file_list_request') {
               const rel = String(msg.relativePath || '');
@@ -890,7 +1165,8 @@ function startHostTlsServer(): Promise<number> {
                     type: 'file_list_response',
                     relativePath: rel,
                     entries,
-                    rootLabel: 'WiFiLink Desktop Shared',
+                    rootLabel: getActiveFileRootLabel(),
+                    isInternalStorage: false,
                   })
                 );
               } catch (err) {
@@ -946,7 +1222,7 @@ function startHostTlsServer(): Promise<number> {
                       })
                     );
                   }
-                } else if (action === 'DELETE' && target !== path.resolve(SHARED_ROOT)) {
+                } else if (action === 'DELETE' && target !== getActiveFileRoot()) {
                   fs.rmSync(target, { recursive: true, force: true });
                   const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
                   socket.write(
@@ -954,6 +1230,7 @@ function startHostTlsServer(): Promise<number> {
                       type: 'file_list_response',
                       relativePath: parent,
                       entries: listSharedDirectory(parent),
+                      rootLabel: getActiveFileRootLabel(),
                     })
                   );
                 } else if (action === 'CREATE_FOLDER' || action === 'MKDIR') {
@@ -967,6 +1244,7 @@ function startHostTlsServer(): Promise<number> {
                         type: 'file_list_response',
                         relativePath: parentRel,
                         entries: listSharedDirectory(parentRel),
+                        rootLabel: getActiveFileRootLabel(),
                       })
                     );
                   }
@@ -984,13 +1262,14 @@ function startHostTlsServer(): Promise<number> {
                       type: 'file_list_response',
                       relativePath: rel,
                       entries: listSharedDirectory(rel),
+                      rootLabel: getActiveFileRootLabel(),
                     })
                   );
-                } else if (action === 'RENAME' && arg.trim() && target !== path.resolve(SHARED_ROOT)) {
+                } else if (action === 'RENAME' && arg.trim() && target !== getActiveFileRoot()) {
                   const cleanName = path.basename(arg.trim()).replace(/[^\w.\- ()]/g, '_');
                   const nextTarget = path.join(path.dirname(target), cleanName);
-                  const base = path.resolve(SHARED_ROOT);
-                  if (nextTarget.startsWith(base + path.sep) && !fs.existsSync(nextTarget)) {
+                  const base = getActiveFileRoot();
+                  if (isPathInsideRoot(nextTarget, base) && !fs.existsSync(nextTarget)) {
                     fs.renameSync(target, nextTarget);
                   }
                   const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
@@ -999,6 +1278,7 @@ function startHostTlsServer(): Promise<number> {
                       type: 'file_list_response',
                       relativePath: parent,
                       entries: listSharedDirectory(parent),
+                      rootLabel: getActiveFileRootLabel(),
                     })
                   );
                 }
@@ -1077,7 +1357,7 @@ function startHostTlsServer(): Promise<number> {
                         type: 'file_list_response',
                         relativePath: tr.destinationDirPath,
                         entries: listSharedDirectory(tr.destinationDirPath),
-                        rootLabel: 'WiFiLink Desktop Shared',
+                        rootLabel: getActiveFileRootLabel(),
                       })
                     );
                   }
@@ -1140,11 +1420,14 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
-              const btn = Number(msg.button) === 2 ? 'right' : 'left';
+              const btn: 'left' | 'right' = Number(msg.button) === 2 ? 'right' : 'left';
+              const xNorm = Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5));
+              const yNorm = Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5));
+              void dispatchOsInputWithLog({ kind: 'cursor_click', xNorm, yNorm, button: btn });
               broadcastWs('desktop:command', {
                 kind: 'cursor_click',
-                xNorm: Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5)),
-                yNorm: Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5)),
+                xNorm,
+                yNorm,
                 button: btn,
                 fromDevice,
                 timestampMs: Date.now(),
@@ -1153,10 +1436,14 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
+              const xNorm = Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5));
+              const yNorm = Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5));
+              void dispatchOsInputWithLog({ kind: 'cursor_move', xNorm, yNorm });
               broadcastWs('desktop:command', {
                 kind: 'cursor_move',
-                xNorm: Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5)),
-                yNorm: Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5)),
+                xNorm,
+                yNorm,
+                buttonsMask: typeof msg.buttonsMask === 'number' ? msg.buttonsMask : 0,
                 fromDevice,
                 timestampMs: Date.now(),
               });
@@ -1164,10 +1451,17 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
-              const dy = (Number(msg.startYNorm) - Number(msg.endYNorm)) * 420;
+              const endX = Math.max(0, Math.min(1, Number(msg.endXNorm ?? msg.xNorm) || 0.5));
+              const endY = Math.max(0, Math.min(1, Number(msg.endYNorm ?? msg.yNorm) || 0.5));
+              const dy = Math.round((Number(msg.startYNorm) - endY) * 420);
+              const dx = Math.round((Number(msg.startXNorm) - endX) * 420);
+              void dispatchOsInputWithLog({ kind: 'scroll', deltaY: dy, deltaX: dx, xNorm: endX, yNorm: endY });
               broadcastWs('desktop:command', {
                 kind: 'scroll',
-                deltaY: Math.round(dy),
+                deltaY: dy,
+                deltaX: dx,
+                xNorm: endX,
+                yNorm: endY,
                 fromDevice,
                 timestampMs: Date.now(),
               });
@@ -1175,10 +1469,20 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
-              const dy = Math.round((Number(msg.deltaYNorm) || 0) * -450);
+              const xNorm = Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5));
+              const yNorm = Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5));
+              const rawDy = Number(msg.deltaYNorm) || 0;
+              const rawDx = Number(msg.deltaXNorm) || 0;
+              const dy = Math.round(rawDy * -450);
+              const dx = Math.round(rawDx * -450);
+              const finalDy = dy === 0 && dx === 0 ? 120 : dy;
+              void dispatchOsInputWithLog({ kind: 'scroll', deltaY: finalDy, deltaX: dx, xNorm, yNorm });
               broadcastWs('desktop:command', {
                 kind: 'scroll',
-                deltaY: dy || 120,
+                deltaY: finalDy,
+                deltaX: dx,
+                xNorm,
+                yNorm,
                 fromDevice,
                 timestampMs: Date.now(),
               });
@@ -1186,9 +1490,11 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
+              const text = String(msg.text || '');
+              void dispatchOsInputWithLog({ kind: 'key_text', text });
               broadcastWs('desktop:command', {
                 kind: 'key_text',
-                text: String(msg.text || ''),
+                text,
                 fromDevice,
                 timestampMs: Date.now(),
               });
@@ -1197,8 +1503,37 @@ function startHostTlsServer(): Promise<number> {
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
               const kc = Number(msg.keyCode) || 0;
-              const mappedKey =
-                kc === 67 ? 'BACKSPACE' : kc === 66 ? 'ENTER' : kc === 61 ? 'TAB' : kc === 111 || kc === 4 ? 'ESCAPE' : 'SPACE';
+              const explicitName = typeof msg.keyName === 'string' ? msg.keyName.toUpperCase() : '';
+              const validKeys: SpecialKeyName[] = [
+                'ENTER', 'BACKSPACE', 'TAB', 'ESCAPE', 'SPACE',
+                'UP', 'DOWN', 'LEFT', 'RIGHT', 'DELETE', 'HOME', 'END',
+              ];
+              const mappedKey: SpecialKeyName = validKeys.includes(explicitName as SpecialKeyName)
+                ? (explicitName as SpecialKeyName)
+                : kc === 67
+                ? 'BACKSPACE'
+                : kc === 66
+                ? 'ENTER'
+                : kc === 61
+                ? 'TAB'
+                : kc === 111 || kc === 4
+                ? 'ESCAPE'
+                : kc === 19
+                ? 'UP'
+                : kc === 20
+                ? 'DOWN'
+                : kc === 21
+                ? 'LEFT'
+                : kc === 22
+                ? 'RIGHT'
+                : kc === 112
+                ? 'DELETE'
+                : kc === 122
+                ? 'HOME'
+                : kc === 123
+                ? 'END'
+                : 'SPACE';
+              void dispatchOsInputWithLog({ kind: 'special_key', key: mappedKey });
               broadcastWs('desktop:command', {
                 kind: 'special_key',
                 key: mappedKey,
@@ -1209,7 +1544,8 @@ function startHostTlsServer(): Promise<number> {
               const fromDevice = String(
                 authenticatedPeer?.deviceName || peerHello?.deviceName || 'Android App'
               );
-              const action = String(msg.action || '');
+              const action = String(msg.action || '') as SystemActionType;
+              void dispatchOsInputWithLog({ kind: 'system_action', action });
               if (action === 'HOME') {
                 broadcastWs('desktop:command', {
                   kind: 'switch_tab',
@@ -1343,6 +1679,9 @@ function disconnectController(reason = 'User disconnected', slotTarget: number |
   }
   slot.sessionStartedAtMs = null;
   slot.targetPeer = null;
+  slot.videoFrameTimestamps = [];
+  slot.videoByteSamples = [];
+  slot.lastVideoMetricsSyncMs = 0;
   setControllerState({ status: 'IDLE' }, slot.slotIndex);
 }
 
@@ -1534,23 +1873,57 @@ function connectToRemotePeer(
     for (const pkt of packets) {
       if (pkt.kind === 'video') {
         const isJpeg =
-          (pkt.flags & (1 << 16)) !== 0 ||
+          (pkt.flags & FLAG_JPEG_IMAGE) !== 0 ||
           (pkt.data.length >= 2 && pkt.data[0] === 0xff && pkt.data[1] === 0xd8);
-        const videoPayload = {
-          slotIndex: slot.slotIndex,
-          peerId: remotePeerId,
-          width: pkt.width,
-          height: pkt.height,
-          rotation: pkt.rotation,
-          flags: pkt.flags,
-          codec: isJpeg ? 'jpeg' : 'h264',
-          bytes: pkt.data.length,
-          base64: pkt.data.toString('base64'),
-        };
-        broadcastWs('remote:slot_video', videoPayload);
-        if (slot.slotIndex === activeSlotIndex) {
-          broadcastWs('remote:video', videoPayload);
+        const now = Date.now();
+        slot.videoFrameTimestamps.push(now);
+        slot.videoByteSamples.push({ ts: now, bytes: pkt.data.length });
+        const cutoff = now - 1500;
+        while (slot.videoFrameTimestamps.length > 0 && slot.videoFrameTimestamps[0] < cutoff) {
+          slot.videoFrameTimestamps.shift();
         }
+        while (slot.videoByteSamples.length > 0 && slot.videoByteSamples[0].ts < cutoff) {
+          slot.videoByteSamples.shift();
+        }
+        if (slot.state.status === 'CONNECTED' && now - slot.lastVideoMetricsSyncMs >= 450) {
+          slot.lastVideoMetricsSyncMs = now;
+          const spanSec = Math.max(
+            0.5,
+            slot.videoFrameTimestamps.length > 1
+              ? (now - slot.videoFrameTimestamps[0]) / 1000
+              : 1
+          );
+          const measuredFps = Math.max(1, Math.round(slot.videoFrameTimestamps.length / spanSec));
+          const totalBytes = slot.videoByteSamples.reduce((acc, s) => acc + s.bytes, 0);
+          const measuredBitrateKbps = Math.max(1, Math.round((totalBytes * 8) / spanSec / 1000));
+          setControllerState(
+            {
+              status: 'CONNECTED',
+              metrics: {
+                ...slot.state.metrics,
+                fps: measuredFps,
+                bitrateKbps: measuredBitrateKbps,
+                streamWidth: pkt.width > 0 ? pkt.width : slot.state.metrics.streamWidth,
+                streamHeight: pkt.height > 0 ? pkt.height : slot.state.metrics.streamHeight,
+                isScreenReceiving: true,
+              },
+            },
+            slot.slotIndex
+          );
+        }
+        // Single zero-base64 binary WV WebSocket packet [0x57, 0x56, slotIndex, codec, flags(u32BE), w(u16BE), h(u16BE), ptsUs(u64BE), payload...]
+        const frameBuf = Buffer.allocUnsafe(20 + pkt.data.length);
+        frameBuf[0] = 0x57; // 'W'
+        frameBuf[1] = 0x56; // 'V'
+        frameBuf[2] = slot.slotIndex & 0xff;
+        frameBuf[3] = isJpeg ? 1 : 0;
+        frameBuf.writeUInt32BE(pkt.flags >>> 0, 4);
+        frameBuf.writeUInt16BE(Math.max(0, Math.min(65535, pkt.width || 0)), 8);
+        frameBuf.writeUInt16BE(Math.max(0, Math.min(65535, pkt.height || 0)), 10);
+        const ptsBig = typeof pkt.ptsUs === 'number' && pkt.ptsUs >= 0 ? BigInt(Math.round(pkt.ptsUs)) : 0n;
+        frameBuf.writeBigUInt64BE(ptsBig, 12);
+        pkt.data.copy(frameBuf, 20);
+        broadcastWsBinary(frameBuf);
         continue;
       }
 
@@ -1671,7 +2044,17 @@ function connectToRemotePeer(
           durationKey: slot.targetPeer?.durationKey || store.state.preferences.defaultTrustDuration,
         });
 
-        socket.write(encodeControlPacket({ type: 'stream_control', requestKeyframe: true }));
+        const streamParams = getPreferredStreamParams();
+        socket.write(
+          encodeControlPacket({
+            type: 'stream_control',
+            requestKeyframe: true,
+            targetBitrateBps: streamParams.targetBitrateBps,
+            maxWidth: streamParams.maxWidth,
+            maxHeight: streamParams.maxHeight,
+            requestHighFpsCapture: true,
+          })
+        );
         socket.write(encodeControlPacket({ type: 'file_list_request', relativePath: '' }));
         socket.write(encodeControlPacket({ type: 'installed_apps_request' }));
         socket.write(encodeControlPacket({ type: 'ping', seq: Date.now(), sentAtMs: Date.now() }));
@@ -1688,7 +2071,7 @@ function connectToRemotePeer(
               port: target.port,
               rttMs: 12,
               fps: msg.hostScreenSharing ? 30 : 0,
-              bitrateKbps: msg.hostScreenSharing ? 4000 : 0,
+              bitrateKbps: msg.hostScreenSharing ? Math.round(streamParams.targetBitrateBps / 1000) : 0,
               streamWidth: 1280,
               streamHeight: 720,
               tlsProtocol: socket.getProtocol() || 'TLSv1.3',
@@ -1696,6 +2079,10 @@ function connectToRemotePeer(
               remoteInputReady: Boolean(msg.hostRemoteControlReady),
               batteryPercent: typeof msg.batteryPercent === 'number' ? msg.batteryPercent : null,
               activeAppName: null,
+              controlSupport:
+                typeof msg.controlSupport === 'string' ? msg.controlSupport : null,
+              controlNote:
+                typeof msg.controlNote === 'string' ? msg.controlNote : null,
             },
           },
           slot.slotIndex
@@ -1751,6 +2138,14 @@ function connectToRemotePeer(
             metrics: {
               ...slot.state.metrics,
               activeAppName: String(msg.appName || msg.packageName || ''),
+              controlSupport:
+                typeof msg.controlSupport === 'string'
+                  ? msg.controlSupport
+                  : slot.state.metrics.controlSupport ?? null,
+              controlNote:
+                typeof msg.controlNote === 'string'
+                  ? msg.controlNote
+                  : slot.state.metrics.controlNote ?? null,
             },
           },
           slot.slotIndex
@@ -1976,8 +2371,35 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/bootstrap', (_req, res) => {
+  app.get('/api/capabilities', async (req, res) => {
+    const force = req.query.refresh === '1';
+    const caps = await getCurrentCapabilities(force);
+    res.json(caps);
+  });
+
+  app.post('/api/capabilities/check', async (_req, res) => {
+    const caps = await getCurrentCapabilities(true);
+    broadcastWs('capabilities:updated', caps);
+    res.json(caps);
+  });
+
+  app.post('/api/host/os-input', async (req, res) => {
+    const ev = req.body as OsInputEvent;
+    if (!ev || typeof ev.kind !== 'string') {
+      res.status(400).json({ ok: false, error: 'Valid OsInputEvent kind required.' });
+      return;
+    }
+    const result = await dispatchOsInputWithLog(ev);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.get('/api/bootstrap', async (_req, res) => {
     const lan = getLocalLanIp();
+    const capabilities = await getCurrentCapabilities(false);
     res.json({
       identity: {
         peerId: identity.peerId,
@@ -1986,6 +2408,7 @@ async function startServer() {
       },
       user: store.state.activeSession,
       preferences: store.state.preferences,
+      capabilities,
       speedHistory: store.state.speedHistory,
       trustedPeers: store.state.trustedPeers,
       connectionHistory: store.state.connectionHistory,
@@ -2213,8 +2636,19 @@ async function startServer() {
   });
 
   // --- Preferences, Trust, and History ---
-  app.patch('/api/preferences', (req, res) => {
+  app.patch('/api/preferences', async (req, res) => {
     const next = req.body as Partial<DesktopPreferences>;
+    if (
+      next.pcFileAccessScope !== undefined &&
+      next.pcFileAccessScope !== 'FULL_SYSTEM' &&
+      next.pcFileAccessScope !== 'HOME_DIRECTORY' &&
+      next.pcFileAccessScope !== 'SHARED_ONLY'
+    ) {
+      delete next.pcFileAccessScope;
+    }
+    if (next.osControlEnabled !== undefined) {
+      next.osControlEnabled = Boolean(next.osControlEnabled);
+    }
     store.state.preferences = { ...store.state.preferences, ...next };
     if (typeof next.autoApproveSameLan === 'boolean') {
       store.state.anytimeMobile.autoApproveSameLan = next.autoApproveSameLan;
@@ -2228,6 +2662,8 @@ async function startServer() {
       lanDiscovery.broadcastProbeAndBeacon();
       maybeAutoConnectTrustedLanPeer(getDiscoveredPeersList());
     }
+    const caps = await getCurrentCapabilities(false);
+    broadcastWs('capabilities:updated', caps);
     res.json(store.state.preferences);
   });
 
@@ -2306,11 +2742,19 @@ async function startServer() {
   });
 
   // --- Shared Files (Local Root + Remote Relay) ---
-  app.get('/api/files/list', (req, res) => {
+  app.get('/api/files/list', async (req, res) => {
     try {
       const rel = String(req.query.path || '');
       const entries = listSharedDirectory(rel);
-      res.json({ relativePath: rel, entries, rootLabel: '~/.wifilink/shared' });
+      const caps = await getCurrentCapabilities(false);
+      res.json({
+        relativePath: rel,
+        entries,
+        rootLabel: getActiveFileRootLabel(),
+        fileRootPath: caps.fileRootPath,
+        fileAccessScope: caps.fileAccessScope,
+        quickRoots: caps.quickRoots,
+      });
     } catch (err) {
       res.status(400).json({ error: String(err) });
     }
@@ -2356,13 +2800,13 @@ async function startServer() {
         return;
       }
       const source = resolveSafeSharedPath(rel);
-      const base = path.resolve(SHARED_ROOT);
+      const base = getActiveFileRoot();
       if (source === base || !fs.existsSync(source)) {
         res.status(404).json({ error: 'Source file or folder not found.' });
         return;
       }
       const target = path.join(path.dirname(source), newName);
-      if (!target.startsWith(base + path.sep)) {
+      if (!isPathInsideRoot(target, base)) {
         res.status(400).json({ error: 'Invalid target filename.' });
         return;
       }
@@ -2384,7 +2828,7 @@ async function startServer() {
         ? (req.body.relativePaths as unknown[]).map((p) => String(p || ''))
         : [];
       const currentDir = String(req.body?.currentDir || '');
-      const base = path.resolve(SHARED_ROOT);
+      const base = getActiveFileRoot();
       let deletedCount = 0;
       for (const rel of paths) {
         if (!rel) continue;
@@ -2483,8 +2927,8 @@ async function startServer() {
     try {
       const rel = String(req.query.path || '');
       const target = resolveSafeSharedPath(rel);
-      if (target === path.resolve(SHARED_ROOT)) {
-        res.status(400).json({ error: 'Cannot delete root shared folder' });
+      if (target === getActiveFileRoot()) {
+        res.status(400).json({ error: 'Cannot delete root storage folder' });
         return;
       }
       if (fs.existsSync(target)) {
@@ -2534,21 +2978,81 @@ async function startServer() {
     res.json(getHostStateSnapshot());
   });
 
-  app.post('/api/host/share-screen', (req, res) => {
+  app.post('/api/host/share-screen', async (req, res) => {
     hostSharingScreen = Boolean(req.body?.sharing);
-    if (hostActiveSocket) {
+    if (!hostSharingScreen) {
+      nativeOsScreen.stop();
+      lastHostScreenFrame = null;
+    }
+    if (hostActiveSocket && !hostActiveSocket.destroyed) {
       hostActiveSocket.write(
         encodeControlPacket({
           type: 'stream_status',
           active: hostSharingScreen,
-          width: hostSharingScreen ? 1280 : 0,
-          height: hostSharingScreen ? 720 : 0,
+          width: hostSharingScreen ? lastHostScreenFrame?.width || 1280 : 0,
+          height: hostSharingScreen ? lastHostScreenFrame?.height || 720 : 0,
           bitrateBps: hostSharingScreen ? 4_000_000 : 0,
         })
       );
+      if (hostSharingScreen && lastHostScreenFrame) {
+        hostActiveSocket.write(
+          encodeVideoPacket(
+            FLAG_JPEG_IMAGE,
+            lastHostScreenFrame.ptsUs,
+            lastHostScreenFrame.width,
+            lastHostScreenFrame.height,
+            0,
+            lastHostScreenFrame.jpegBuffer
+          )
+        );
+      }
     }
     broadcastWs('host:state', getHostStateSnapshot());
+    broadcastWs('capabilities:updated', await getCurrentCapabilities(false));
     res.json(getHostStateSnapshot());
+  });
+
+  app.post('/api/host/native-screen', async (req, res) => {
+    const enable = Boolean(req.body?.sharing);
+    if (!enable) {
+      nativeOsScreen.stop();
+      hostSharingScreen = false;
+      lastHostScreenFrame = null;
+      if (hostActiveSocket && !hostActiveSocket.destroyed) {
+        hostActiveSocket.write(
+          encodeControlPacket({ type: 'stream_status', active: false, width: 0, height: 0, bitrateBps: 0 })
+        );
+      }
+      const caps = await getCurrentCapabilities(false);
+      broadcastWs('host:state', getHostStateSnapshot());
+      broadcastWs('capabilities:updated', caps);
+      res.json({ hostState: getHostStateSnapshot(), capabilities: caps });
+      return;
+    }
+
+    if (!hostDiscoverable) {
+      await startHostTlsServer().catch(() => {});
+    }
+
+    const result = await nativeOsScreen.start(
+      (jpegBuf, w, h) => handleIncomingHostScreenFrame(jpegBuf, w, h),
+      () => {
+        hostSharingScreen = false;
+        broadcastWs('host:state', getHostStateSnapshot());
+      }
+    );
+
+    if (!result.ok) {
+      const caps = await getCurrentCapabilities(false);
+      res.status(400).json({ error: result.error, hostState: getHostStateSnapshot(), capabilities: caps });
+      return;
+    }
+
+    hostSharingScreen = true;
+    const caps = await getCurrentCapabilities(false);
+    broadcastWs('host:state', getHostStateSnapshot());
+    broadcastWs('capabilities:updated', caps);
+    res.json({ hostState: getHostStateSnapshot(), capabilities: caps, backend: result.backend });
   });
 
   app.post('/api/host/emergency-stop', (_req, res) => {
@@ -2788,14 +3292,38 @@ async function startServer() {
     const rawBody = (req.body || {}) as Record<string, unknown>;
     const slotIdx = clampSlotIndex(rawBody.slotIndex);
     const slot = controllerSlots[slotIdx];
-    const msg = { ...rawBody };
+    const msg: Record<string, unknown> = { ...rawBody };
     delete msg.slotIndex;
 
     if (!msg || typeof msg.type !== 'string') {
       res.status(400).json({ error: 'Control message type required' });
       return;
     }
-    if (slot.socket) {
+
+    // Match Android ControlMessage.InputScroll exact float schema (deltaXNorm, deltaYNorm)
+    if (msg.type === 'input_scroll') {
+      const clampNorm = (v: number) => Math.max(-1, Math.min(1, Number.isFinite(v) ? v : 0));
+      const rawDxNorm =
+        typeof msg.deltaXNorm === 'number'
+          ? msg.deltaXNorm
+          : typeof msg.deltaX === 'number'
+          ? -msg.deltaX / 300
+          : 0;
+      const rawDyNorm =
+        typeof msg.deltaYNorm === 'number'
+          ? msg.deltaYNorm
+          : typeof msg.deltaY === 'number'
+          ? -msg.deltaY / 300
+          : 0;
+      msg.xNorm = Math.max(0, Math.min(1, Number(msg.xNorm) || 0.5));
+      msg.yNorm = Math.max(0, Math.min(1, Number(msg.yNorm) || 0.5));
+      msg.deltaXNorm = clampNorm(rawDxNorm);
+      msg.deltaYNorm = clampNorm(rawDyNorm);
+      delete msg.deltaX;
+      delete msg.deltaY;
+    }
+
+    if (slot.socket && !slot.socket.destroyed) {
       slot.socket.write(encodeControlPacket(msg));
       addProtocolLog('OUT', 'TLS_WIRE', msg.type, `[S${slotIdx + 1}] ${JSON.stringify(msg).slice(0, 128)}`);
     } else if (slot.targetPeer) {
@@ -2808,12 +3336,44 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/remote/stream-control', (req, res) => {
+    const slotIdx = clampSlotIndex(req.body?.slotIndex);
+    const slot = controllerSlots[slotIdx];
+    if (!slot.socket || slot.socket.destroyed) {
+      res.status(400).json({ error: 'No active TLS remote session in this screen slot.' });
+      return;
+    }
+    const defaults = getPreferredStreamParams();
+    const payload: Record<string, unknown> = {
+      type: 'stream_control',
+      requestKeyframe: req.body?.requestKeyframe !== false,
+      targetBitrateBps:
+        typeof req.body?.targetBitrateBps === 'number'
+          ? req.body.targetBitrateBps
+          : defaults.targetBitrateBps,
+      maxWidth: typeof req.body?.maxWidth === 'number' ? req.body.maxWidth : defaults.maxWidth,
+      maxHeight: typeof req.body?.maxHeight === 'number' ? req.body.maxHeight : defaults.maxHeight,
+      requestHighFpsCapture: Boolean(req.body?.requestHighFpsCapture ?? true),
+    };
+    if (typeof req.body?.preferFastUiMirror === 'boolean') {
+      payload.preferFastUiMirror = req.body.preferFastUiMirror;
+    }
+    slot.socket.write(encodeControlPacket(payload));
+    addProtocolLog(
+      'OUT',
+      'TLS_WIRE',
+      'stream_control',
+      `[S${slotIdx + 1}] keyframe=${Boolean(payload.requestKeyframe)} fastMirror=${String(payload.preferFastUiMirror ?? 'auto')}`
+    );
+    res.json({ ok: true });
+  });
+
   app.post('/api/remote/system-action', (req, res) => {
     const slotIdx = clampSlotIndex(req.body?.slotIndex);
     const slot = controllerSlots[slotIdx];
     const action = req.body?.action as SystemActionType;
     const msg = { type: 'input_system', action };
-    if (slot.socket) {
+    if (slot.socket && !slot.socket.destroyed) {
       slot.socket.write(encodeControlPacket(msg));
     } else if (slot.targetPeer) {
       const mobile = wsMobilePeers.get(slot.targetPeer.peerId);
@@ -2852,7 +3412,14 @@ async function startServer() {
     const relativePath = String(req.body?.relativePath || '');
     const argument = typeof req.body?.argument === 'string' ? req.body.argument : null;
     const slot = getSlotOrFirstConnected(req.body?.slotIndex);
-    if (slot.socket) {
+    const androidAllowed = new Set(['PREVIEW_TEXT', 'RENAME', 'COPY', 'MOVE', 'DELETE']);
+    if (slot.socket && !slot.socket.destroyed) {
+      if (slot.targetPeer?.platform !== 'DESKTOP' && !androidAllowed.has(action)) {
+        res.status(400).json({
+          error: `Android host supports Browse, Preview, Rename, Copy, Move, and Delete (${action} is desktop-only).`,
+        });
+        return;
+      }
       slot.socket.write(
         encodeControlPacket({ type: 'file_action_request', action, relativePath, argument })
       );
@@ -2871,8 +3438,16 @@ async function startServer() {
       res.status(400).json({ error: 'Folder name required.' });
       return;
     }
-    if (!slot.socket) {
+    if (!slot.socket || slot.socket.destroyed) {
       res.status(400).json({ error: 'Connect to a TLS remote peer first.' });
+      return;
+    }
+    // Android WireProtocol enum RemoteFileAction only allows PREVIEW_TEXT, RENAME, COPY, MOVE, DELETE;
+    // sending CREATE_FOLDER would throw SerializationException and drop the TLS session.
+    if (slot.targetPeer?.platform !== 'DESKTOP') {
+      res.status(400).json({
+        error: 'Creating new folders remotely is only supported on Desktop peers; Android hosts support Upload, Download, Rename & Delete.',
+      });
       return;
     }
     slot.socket.write(
@@ -2987,13 +3562,59 @@ async function startServer() {
     const enabled = Boolean(req.body?.enabled);
     const source = (String(req.body?.source || 'DEVICE_PLAYBACK') as AudioSourceMode);
     const slot = getSlotOrFirstConnected(req.body?.slotIndex);
-    if (!slot.socket) {
-      res.status(400).json({ error: 'Connect to a remote TLS peer first.' });
+    if (slot.socket && !slot.socket.destroyed) {
+      slot.socket.write(encodeControlPacket({ type: 'audio_control', enabled, source }));
+      addProtocolLog('OUT', 'TLS_WIRE', 'audio_control', `[S${slot.slotIndex + 1}] ${enabled ? 'START' : 'STOP'} ${source}`);
+      broadcastWs('remote:audio_status', { active: enabled, source, sampleRateHz: 24000 });
+      res.json({ ok: true, enabled, source, sampleRateHz: 24000 });
       return;
     }
-    slot.socket.write(encodeControlPacket({ type: 'audio_control', enabled, source }));
-    addProtocolLog('OUT', 'TLS_WIRE', 'audio_control', `[S${slot.slotIndex + 1}] ${enabled ? 'START' : 'STOP'} ${source}`);
-    res.json({ ok: true });
+    if (slot.targetPeer) {
+      const mobile = wsMobilePeers.get(slot.targetPeer.peerId);
+      if (mobile && mobile.ws.readyState === WebSocket.OPEN) {
+        mobile.ws.send(
+          JSON.stringify({ type: 'remote:control', payload: { type: 'audio_control', enabled, source } })
+        );
+        addProtocolLog('OUT', 'WS_RELAY', 'audio_control', `[S${slot.slotIndex + 1}] ${enabled ? 'START' : 'STOP'} ${source}`);
+        broadcastWs('remote:audio_status', { active: enabled, source, sampleRateHz: 24000 });
+        res.json({ ok: true, enabled, source, sampleRateHz: 24000 });
+        return;
+      }
+    }
+    if (hostActiveSocket && !hostActiveSocket.destroyed) {
+      hostStreamingAudio = enabled;
+      hostActiveSocket.write(
+        encodeControlPacket({
+          type: 'audio_status',
+          active: enabled,
+          source,
+          sampleRateHz: 24000,
+        })
+      );
+      broadcastWs('host:state', getHostStateSnapshot());
+      broadcastWs('remote:audio_status', { active: enabled, source, sampleRateHz: 24000 });
+      res.json({ ok: true, enabled, source, sampleRateHz: 24000 });
+      return;
+    }
+    res.status(400).json({ error: 'Connect to a remote TLS or LAN peer first to control peer audio.' });
+  });
+
+  app.post('/api/host/audio-control', (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    const source = (String(req.body?.source || 'MICROPHONE') as AudioSourceMode);
+    hostStreamingAudio = enabled;
+    if (hostActiveSocket && !hostActiveSocket.destroyed) {
+      hostActiveSocket.write(
+        encodeControlPacket({
+          type: 'audio_status',
+          active: enabled,
+          source,
+          sampleRateHz: 24000,
+        })
+      );
+    }
+    broadcastWs('host:state', getHostStateSnapshot());
+    res.json({ ok: true, hostState: getHostStateSnapshot(), source });
   });
 
   // --- Audio & Recordings Studio ---
@@ -3161,7 +3782,24 @@ async function startServer() {
       req.socket.remoteAddress?.replace('::ffff:', '') ||
       '127.0.0.1';
 
-    ws.on('message', (raw) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        // Binary WH host screen frame [0x57, 0x48, width(u16BE), height(u16BE), ...jpegBytes]
+        if (buf.length > 6 && buf[0] === 0x57 && buf[1] === 0x48) {
+          const width = buf.readUInt16BE(2);
+          const height = buf.readUInt16BE(4);
+          handleIncomingHostScreenFrame(buf.subarray(6), width, height);
+        } else if (buf.length > 8 && buf[0] === 0x57 && buf[1] === 0x41) {
+          // Binary WA microphone PCM frame [0x57, 0x41, targetMode(u8), channels(u8), sampleRateHz(u32BE), ...int16PCM]
+          const targetMode = buf.readUInt8(2);
+          const channels = Math.max(1, Math.min(2, buf.readUInt8(3)));
+          const sampleRateHz = Math.max(8000, Math.min(96000, buf.readUInt32BE(4)));
+          handleIncomingMicAudioFrame(targetMode, sampleRateHz, channels, buf.subarray(8));
+        }
+        return;
+      }
+
       let msg: { type?: string; payload?: Record<string, unknown> };
       try {
         msg = JSON.parse(raw.toString());
@@ -3238,6 +3876,16 @@ async function startServer() {
           fromDevice: ctrl.deviceName,
           timestampMs: Date.now(),
         };
+        if (
+          payload.kind === 'cursor_move' ||
+          payload.kind === 'cursor_click' ||
+          payload.kind === 'scroll' ||
+          payload.kind === 'key_text' ||
+          payload.kind === 'special_key' ||
+          payload.kind === 'system_action'
+        ) {
+          void dispatchOsInputWithLog(payload as OsInputEvent);
+        }
         broadcastWs('desktop:command', cmdPayload);
         if (payload.kind !== 'cursor_move') {
           addProtocolLog('IN', 'WS_RELAY', `mobile:${String(payload.kind || 'cmd')}`, `${ctrl.deviceName}: ${JSON.stringify(payload).slice(0, 100)}`);
@@ -3251,8 +3899,17 @@ async function startServer() {
           }
         }
       } else if (msg.type === 'host:screen_frame') {
-        // Relay captured screen frame from desktop host to connected viewers & mobile controllers
+        // Legacy base64 JSON fallback: relay to TLS WireProtocol clients
         broadcastWs('remote:screen_frame', payload);
+        const dataUrl = typeof payload.dataUrl === 'string' ? payload.dataUrl : '';
+        const b64Match = /^data:image\/(?:jpeg|jpg|png|webp);base64,(.+)$/i.exec(dataUrl);
+        if (b64Match?.[1]) {
+          handleIncomingHostScreenFrame(
+            Buffer.from(b64Match[1], 'base64'),
+            typeof payload.width === 'number' ? payload.width : undefined,
+            typeof payload.height === 'number' ? payload.height : undefined
+          );
+        }
       } else if (msg.type === 'remote:control_ack') {
         addProtocolLog('IN', 'WS_RELAY', 'control_ack', JSON.stringify(payload).slice(0, 120));
       }

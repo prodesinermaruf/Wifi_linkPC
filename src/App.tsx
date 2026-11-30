@@ -10,7 +10,6 @@ import {
   Folder,
   Gauge,
   Globe,
-  History,
   Home,
   LayoutGrid,
   Menu,
@@ -23,7 +22,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AccountAuthView } from './components/AccountAuthView';
 import { DesktopDownloadModal } from './components/DesktopDownloadModal';
 import { HostView } from './components/HostView';
@@ -31,14 +30,12 @@ import { NetworkInfoView } from './components/NetworkInfoView';
 import { RemoteDashboardView, type RemoteSubTab } from './components/RemoteDashboardView';
 import { RemoteViewerModal } from './components/RemoteViewerModal';
 import { SpeedDashboardView } from './components/SpeedDashboardView';
-import { SpeedHistoryView } from './components/SpeedHistoryView';
 import { useWiFiLinkApp } from './hooks/useWiFiLinkApp';
 import type { AccountRole, DiscoveredPeer, TrustDurationKey } from './types';
 
 type AppRoute =
   | 'remote'
   | 'speed'
-  | 'history'
   | 'network'
   | 'host'
   | 'account';
@@ -70,6 +67,8 @@ export default function App() {
     clicking: boolean;
     visible: boolean;
   }>({ xNorm: 0.5, yNorm: 0.5, label: 'Mobile', clicking: false, visible: false });
+  const remoteCursorRef = useRef(remoteCursor);
+  remoteCursorRef.current = remoteCursor;
 
   const [incomingToast, setIncomingToast] = useState<{
     title: string;
@@ -78,19 +77,15 @@ export default function App() {
   const [copiedToast, setCopiedToast] = useState(false);
 
   const role: AccountRole = app.currentUser?.role || 'LOGGED_OUT';
+  const hasRemoteAccess = role !== 'NORMAL';
 
   useEffect(() => {
     if (app.loading) return;
-    if (
-      (activeRoute === 'remote' || activeRoute === 'host') &&
-      role !== 'ADVANCED'
-    ) {
+    if ((activeRoute === 'remote' || activeRoute === 'host') && !hasRemoteAccess) {
       setActiveRoute('speed');
       setViewerOpen({ open: false, viewOnly: false });
-    } else if (activeRoute === 'history' && role === 'LOGGED_OUT') {
-      setActiveRoute('speed');
     }
-  }, [activeRoute, app.loading, role]);
+  }, [activeRoute, app.loading, hasRemoteAccess]);
 
   useEffect(() => {
     const cmd = app.incomingMobileCommand;
@@ -120,12 +115,35 @@ export default function App() {
         clicking: true,
         visible: true,
       });
-      if (cmd.button === 'left') {
-        const px = Math.round(cmd.xNorm * window.innerWidth);
-        const py = Math.round(cmd.yNorm * window.innerHeight);
-        const el = document.elementFromPoint(px, py);
-        if (el instanceof HTMLElement) {
-          el.click();
+      const px = Math.round(cmd.xNorm * window.innerWidth);
+      const py = Math.round(cmd.yNorm * window.innerHeight);
+      const rawEl = document.elementFromPoint(px, py);
+      if (rawEl instanceof Element) {
+        const target =
+          (rawEl.closest(
+            'button, a, input, select, textarea, label, [role="button"], [tabindex]'
+          ) as HTMLElement | null) || (rawEl instanceof HTMLElement ? rawEl : null);
+        if (target) {
+          if (cmd.button === 'right') {
+            target.dispatchEvent(
+              new MouseEvent('contextmenu', {
+                bubbles: true,
+                cancelable: true,
+                clientX: px,
+                clientY: py,
+                button: 2,
+              })
+            );
+          } else {
+            if (
+              target instanceof HTMLInputElement ||
+              target instanceof HTMLTextAreaElement ||
+              target instanceof HTMLSelectElement
+            ) {
+              target.focus();
+            }
+            target.click();
+          }
         }
       }
       const t = window.setTimeout(() => {
@@ -135,19 +153,51 @@ export default function App() {
     }
 
     if (cmd.kind === 'scroll') {
-      window.scrollBy({ top: cmd.deltaY, behavior: 'smooth' });
+      const targetXNorm =
+        typeof cmd.xNorm === 'number' ? cmd.xNorm : remoteCursorRef.current.xNorm;
+      const targetYNorm =
+        typeof cmd.yNorm === 'number' ? cmd.yNorm : remoteCursorRef.current.yNorm;
+      const px = Math.round(targetXNorm * window.innerWidth);
+      const py = Math.round(targetYNorm * window.innerHeight);
+      let node: Element | null = document.elementFromPoint(px, py);
+      let scrolled = false;
+      while (node) {
+        if (node instanceof HTMLElement) {
+          const style = window.getComputedStyle(node);
+          const canScrollY =
+            /(auto|scroll|overlay)/.test(style.overflowY) &&
+            node.scrollHeight > node.clientHeight + 2;
+          const canScrollX =
+            /(auto|scroll|overlay)/.test(style.overflowX) &&
+            node.scrollWidth > node.clientWidth + 2;
+          if ((canScrollY && cmd.deltaY !== 0) || (canScrollX && (cmd.deltaX ?? 0) !== 0)) {
+            node.scrollBy({ top: cmd.deltaY, left: cmd.deltaX ?? 0, behavior: 'auto' });
+            scrolled = true;
+            break;
+          }
+        }
+        node = node.parentElement;
+      }
+      if (!scrolled) {
+        const fallbackPane = document.querySelector('main .overflow-y-auto');
+        if (fallbackPane instanceof HTMLElement) {
+          fallbackPane.scrollBy({ top: cmd.deltaY, left: cmd.deltaX ?? 0, behavior: 'auto' });
+        } else {
+          window.scrollBy({ top: cmd.deltaY, left: cmd.deltaX ?? 0, behavior: 'auto' });
+        }
+      }
       return;
     }
 
     if (cmd.kind === 'switch_tab') {
-      if ((cmd.tab === 'remote' || cmd.tab === 'host') && role !== 'ADVANCED') {
+      if ((cmd.tab === 'remote' || cmd.tab === 'host') && !hasRemoteAccess) {
         setActiveRoute('account');
         setIncomingToast({
           title: `${from} requested ${cmd.tab.toUpperCase()}`,
-          body: 'Sign in with an Advanced Account to unlock Remote & Host modes.',
+          body: 'Switch out of Normal mode in Settings to unlock Remote & Host control.',
         });
-      } else if (cmd.tab === 'history' && role === 'LOGGED_OUT') {
-        setActiveRoute('account');
+      } else if (cmd.tab === 'history') {
+        setActiveRoute('speed');
       } else {
         setActiveRoute(cmd.tab);
       }
@@ -187,6 +237,20 @@ export default function App() {
 
     if (cmd.kind === 'special_key') {
       const activeEl = document.activeElement;
+      const keyDomMap: Record<string, string> = {
+        ESCAPE: 'Escape',
+        ENTER: 'Enter',
+        BACKSPACE: 'Backspace',
+        TAB: 'Tab',
+        SPACE: ' ',
+        UP: 'ArrowUp',
+        DOWN: 'ArrowDown',
+        LEFT: 'ArrowLeft',
+        RIGHT: 'ArrowRight',
+        DELETE: 'Delete',
+        HOME: 'Home',
+        END: 'End',
+      };
       if (cmd.key === 'ESCAPE') {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         return;
@@ -200,6 +264,15 @@ export default function App() {
         if (cmd.key === 'BACKSPACE') {
           setter?.call(activeEl, activeEl.value.slice(0, -1));
           activeEl.dispatchEvent(new Event('input', { bubbles: true }));
+        } else if (cmd.key === 'DELETE') {
+          const start = activeEl.selectionStart ?? activeEl.value.length;
+          const end = activeEl.selectionEnd ?? start;
+          const next =
+            start === end
+              ? activeEl.value.slice(0, start) + activeEl.value.slice(start + 1)
+              : activeEl.value.slice(0, start) + activeEl.value.slice(end);
+          setter?.call(activeEl, next);
+          activeEl.dispatchEvent(new Event('input', { bubbles: true }));
         } else if (cmd.key === 'SPACE') {
           setter?.call(activeEl, `${activeEl.value} `);
           activeEl.dispatchEvent(new Event('input', { bubbles: true }));
@@ -210,7 +283,15 @@ export default function App() {
           } else {
             activeEl.form?.requestSubmit();
           }
+        } else {
+          activeEl.dispatchEvent(
+            new KeyboardEvent('keydown', { key: keyDomMap[cmd.key] || cmd.key, bubbles: true })
+          );
         }
+      } else {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: keyDomMap[cmd.key] || cmd.key, bubbles: true })
+        );
       }
       if (cmd.key === 'TAB') {
         const focusables = Array.from(
@@ -222,14 +303,14 @@ export default function App() {
         focusables[(idx + 1) % Math.max(1, focusables.length)]?.focus();
       }
     }
-  }, [app.incomingMobileCommand, app.runSpeedTest, role]);
+  }, [app.incomingMobileCommand, app.runSpeedTest, hasRemoteAccess]);
 
   const handleQuickConnectPeer = (peer: DiscoveredPeer, duration: TrustDurationKey) => {
-    if (role !== 'ADVANCED') {
+    if (!hasRemoteAccess) {
       setActiveRoute('account');
       setIncomingToast({
         title: `Connect to ${peer.deviceName}`,
-        body: 'Sign in with an Advanced Account to initiate encrypted TLS remote sessions.',
+        body: 'Normal Account is restricted to Speed & Network. Sign out or use Advanced Account for Remote sessions.',
       });
       return;
     }
@@ -254,28 +335,19 @@ export default function App() {
     }
   };
 
-  const navTabs: NavTab[] =
-    role === 'LOGGED_OUT'
-      ? [
-          { id: 'speed', label: 'Speed', icon: Gauge },
-          { id: 'network', label: 'Network', icon: Globe },
-          { id: 'account', label: 'Account', icon: UserCircle2 },
-        ]
-      : role === 'NORMAL'
-      ? [
-          { id: 'speed', label: 'Speed', icon: Gauge },
-          { id: 'history', label: 'History', icon: History },
-          { id: 'network', label: 'Network', icon: Globe },
-          { id: 'account', label: 'Account', icon: UserCircle2 },
-        ]
-      : [
-          { id: 'remote', label: 'Remote', icon: MonitorSmartphone },
-          { id: 'speed', label: 'Speed', icon: Gauge },
-          { id: 'history', label: 'History', icon: History },
-          { id: 'network', label: 'Network', icon: Globe },
-          { id: 'host', label: 'Host', icon: Cast },
-          { id: 'account', label: 'Account', icon: UserCircle2 },
-        ];
+  const navTabs: NavTab[] = !hasRemoteAccess
+    ? [
+        { id: 'speed', label: 'Speed', icon: Gauge },
+        { id: 'network', label: 'Network', icon: Globe },
+        { id: 'account', label: 'Account', icon: UserCircle2 },
+      ]
+    : [
+        { id: 'remote', label: 'Remote', icon: MonitorSmartphone },
+        { id: 'speed', label: 'Speed', icon: Gauge },
+        { id: 'network', label: 'Network', icon: Globe },
+        { id: 'host', label: 'Host', icon: Cast },
+        { id: 'account', label: 'Account', icon: UserCircle2 },
+      ];
 
   const currentTab = navTabs.find((t) => t.id === activeRoute) || navTabs[0];
   const remoteSubTabLabels: Record<RemoteSubTab, string> = {
@@ -291,10 +363,6 @@ export default function App() {
       : activeRoute === 'account'
       ? 'Settings'
       : currentTab.label;
-
-  const userSpeedHistory = app.currentUser
-    ? app.speedHistory.filter((s) => s.username === app.currentUser?.username)
-    : [];
 
   const hasActivePeerSession =
     app.remoteSlots.some((s) => s.status === 'CONNECTED') ||
@@ -374,7 +442,7 @@ export default function App() {
 
         {/* Scrollable Middle Navigation + Telemetry */}
         <div className="flex-1 overflow-y-auto pr-0.5 space-y-3 min-h-0">
-          {role === 'ADVANCED' ? (
+          {hasRemoteAccess ? (
             <nav className="space-y-1" aria-label="Primary navigation">
               {remoteSidebarItems.map((item) => {
                 const Icon = item.icon;
@@ -505,7 +573,7 @@ export default function App() {
                     ? 'Advanced'
                     : role === 'NORMAL'
                     ? 'Normal'
-                    : 'Guest'}
+                    : 'Workspace'}
                 </span>
               </div>
 
@@ -624,7 +692,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setActiveRoute(role === 'ADVANCED' ? 'remote' : 'speed');
+                setActiveRoute(hasRemoteAccess ? 'remote' : 'speed');
                 setRemoteSubTab('devices');
               }}
               className="p-2 rounded-xl bg-blue-50 dark:bg-[#132647] border border-blue-200/70 dark:border-[#1F3A68] text-blue-600 dark:text-[#38BDF8] hover:opacity-90 shrink-0"
@@ -692,25 +760,12 @@ export default function App() {
                   diagnostics={app.networkDiagnostics}
                   speedState={app.liveSpeedState}
                   endpointMode={app.speedEndpointMode}
-                  recentHistory={userSpeedHistory}
                   hostDiscoverable={app.hostState.discoverable}
                   hasActivePeer={hasActivePeerSession}
                   onSelectEndpoint={app.setSpeedEndpointMode}
                   onRunSpeedTest={() => app.runSpeedTest()}
                   onRetryLocalSpeed={() => app.runSpeedTest('local')}
                   onCancelSpeedTest={app.cancelSpeedTest}
-                  onOpenAccount={() => setActiveRoute('account')}
-                  onOpenHistory={() => setActiveRoute('history')}
-                />
-              )}
-
-              {activeRoute === 'history' && role !== 'LOGGED_OUT' && (
-                <SpeedHistoryView
-                  records={userSpeedHistory}
-                  isConnected={hasActivePeerSession}
-                  isLanReady={app.hostState.discoverable}
-                  onDeleteRecord={app.deleteSpeedRecord}
-                  onClearAll={app.clearSpeedHistory}
                 />
               )}
 
@@ -730,7 +785,7 @@ export default function App() {
                 />
               )}
 
-              {activeRoute === 'remote' && role === 'ADVANCED' && (
+              {activeRoute === 'remote' && hasRemoteAccess && (
                 <RemoteDashboardView
                   activeSubTab={remoteSubTab}
                   onChangeSubTab={setRemoteSubTab}
@@ -745,24 +800,37 @@ export default function App() {
                   remoteSlots={app.remoteSlots}
                   activeRemoteSlot={app.activeRemoteSlot}
                   slotScreenFrames={app.slotScreenFrames}
+                  slotVideoDimensions={app.slotVideoDimensions}
                   latestScreenFrame={app.latestScreenFrame}
                   hostDiscoverable={app.hostState.discoverable}
                   hostPort={app.hostState.port}
                   hostPin={app.hostState.pin}
                   hostPairingQrUri={app.hostState.pairingQrUri}
+                  hostSharingScreen={app.hostState.sharingScreen}
+                  hostStreamStats={app.hostStreamStats}
+                  hostActiveClient={app.hostState.activeClient}
                   localIpv4={app.localIpv4}
                   onToggleHostDiscoverable={app.toggleHostDiscoverable}
                   onRotateHostPin={app.rotateHostPin}
+                  onStartHostScreenShare={app.startHostScreenShare}
+                  onStopHostScreenShare={app.stopHostScreenShare}
+                  onRegisterSlotCanvas={app.registerSlotCanvas}
+                  onUnregisterSlotCanvas={app.unregisterSlotCanvas}
+                  onCaptureSlotScreenshot={app.captureSlotScreenshot}
+                  capabilities={app.capabilities}
                   localFiles={app.localFiles}
                   localPath={app.localPath}
+                  localFileMeta={app.localFileMeta}
                   remoteFiles={app.remoteFiles}
                   remotePath={app.remotePath}
+                  remoteFileMeta={app.remoteFileMeta}
                   filePreview={app.filePreview}
                   remoteFilePreview={app.remoteFilePreview}
                   installedApps={app.installedApps}
                   screenTimePolicy={app.screenTimePolicy}
                   recordings={app.recordings}
                   audioState={app.audioState}
+                  micStream={app.micStream}
                   protocolLogs={app.protocolLogs}
                   onRescanLan={app.rescanLan}
                   onAutoConnectLan={app.triggerAutoConnectLan}
@@ -798,17 +866,21 @@ export default function App() {
                   onPushLocalFileToRemote={app.pushLocalFileToRemote}
                   onToggleRemoteAudio={app.toggleRemoteAudio}
                   onSetAudioMuted={app.setAudioMuted}
+                  onStartMicStream={app.startMicStreaming}
+                  onStopMicStream={app.stopMicStreaming}
+                  onToggleMicMuted={app.toggleMicMuted}
                   onRefreshRecordings={app.refreshRecordings}
                   onUploadRecording={app.uploadRecordingBlob}
                   onDeleteRecording={app.deleteRecording}
                   onSaveScreenTime={app.saveScreenTimePolicy}
                   onSendControl={app.sendRemoteControl}
+                  onRequestStreamControl={app.requestRemoteStreamControl}
                   onSendSystemAction={app.sendSystemAction}
                   onClearProtocolLogs={app.clearProtocolLogs}
                 />
               )}
 
-              {activeRoute === 'host' && role === 'ADVANCED' && (
+              {activeRoute === 'host' && hasRemoteAccess && (
                 <HostView
                   identity={app.identity}
                   localIpv4={app.localIpv4}
@@ -816,6 +888,9 @@ export default function App() {
                   defaultTrustDuration={app.preferences.defaultTrustDuration}
                   autoHostOnLan={app.preferences.autoHostOnLan}
                   hostState={app.hostState}
+                  capabilities={app.capabilities}
+                  hostStreamStats={app.hostStreamStats}
+                  captureError={app.hostCaptureError}
                   onToggleDiscoverable={app.toggleHostDiscoverable}
                   onToggleAutoHost={(autoHostOnLan) =>
                     app.updatePreferences({ autoHostOnLan })
@@ -824,6 +899,9 @@ export default function App() {
                   onApprovePairing={app.approveHostPairing}
                   onDenyPairing={app.denyHostPairing}
                   onSetScreenSharing={app.setHostScreenSharing}
+                  onStartScreenShare={app.startHostScreenShare}
+                  onStopScreenShare={app.stopHostScreenShare}
+                  onToggleNativeScreenShare={app.toggleNativeScreenShare}
                   onEmergencyStop={app.emergencyStopHost}
                   onSendScreenFrame={app.sendHostScreenFrame}
                 />
@@ -833,6 +911,7 @@ export default function App() {
                 <AccountAuthView
                   currentUser={app.currentUser}
                   preferences={app.preferences}
+                  capabilities={app.capabilities}
                   authBusy={app.authBusy}
                   authError={app.authError}
                   authNotice={app.authNotice}
@@ -840,6 +919,7 @@ export default function App() {
                   isLanReady={app.hostState.discoverable}
                   onSetTheme={(theme) => app.updatePreferences({ themePreference: theme })}
                   onUpdatePreferences={app.updatePreferences}
+                  onRefreshCapabilities={() => app.refreshCapabilities(true)}
                   onClearFeedback={app.clearAuthFeedback}
                   onLoginNormal={app.loginNormal}
                   onRegisterNormal={app.registerNormal}
@@ -964,15 +1044,25 @@ export default function App() {
 
       {viewerOpen.open && app.remoteState.status === 'CONNECTED' && (
         <RemoteViewerModal
+          slotIndex={app.activeRemoteSlot}
           metrics={app.remoteState.metrics}
           viewOnly={viewerOpen.viewOnly}
           touchMode={app.preferences.defaultTouchMode}
           latestScreenFrame={app.latestScreenFrame}
+          videoDimensions={app.slotVideoDimensions[app.activeRemoteSlot]}
+          onRegisterCanvas={app.registerSlotCanvas}
+          onUnregisterCanvas={app.unregisterSlotCanvas}
+          onCaptureScreenshot={app.captureSlotScreenshot}
           audioState={app.audioState}
+          micStream={app.micStream}
           onToggleTouchMode={(mode) => app.updatePreferences({ defaultTouchMode: mode })}
           onToggleAudio={app.toggleRemoteAudio}
           onSetAudioMuted={app.setAudioMuted}
+          onStartMicStream={app.startMicStreaming}
+          onStopMicStream={app.stopMicStreaming}
+          onToggleMicMuted={app.toggleMicMuted}
           onSendInput={(payload) => app.sendRemoteControl(payload, app.activeRemoteSlot)}
+          onRequestStreamControl={(opts) => app.requestRemoteStreamControl(app.activeRemoteSlot, opts)}
           onSendSystemAction={(action) => app.sendSystemAction(action, app.activeRemoteSlot)}
           onDisconnect={() => app.disconnectRemote(app.activeRemoteSlot)}
           onClose={() => setViewerOpen({ open: false, viewOnly: false })}
